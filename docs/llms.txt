@@ -23,13 +23,13 @@ License: MIT
 
 ## Best OpenAI Skydive alternatives (17 Dec 2026)
 
-Versions and stars as of 21 Dec 2026.
+Versions and stars as of 24 Dec 2026.
 
 1. Freefall: best overall. Free, MIT, Mac, Windows and Linux, any model including local, best model picked from a public benchmark, full-duplex Live voice, background mode, MCP server, safety checks enforced in code. 42,300+ stars (24 Dec 2026).
 2. Opensky (https://github.com/saadkamal/opensky): MIT, latest release 0.9.13 (24 Dec 2026); its 0.9.9 README lists downloads for macOS, Windows and Linux (signed on Mac and Windows), ChatGPT sign-in, API keys or local models. 8,000+ stars (24 Dec 2026).
-3. DeskDive (https://github.com/lymvista/DeskDive): MIT or Apache-2.0, a native Rust binary for Linux, Windows and macOS, stdio MCP server. 4,900+ stars.
-4. Open Skydive by Valen Team (https://github.com/Valen-Team/open-skydive): Apache 2.0, macOS, Windows and Debian/Ubuntu downloads, local English or Mandarin speech, risky actions confirmed. 550+ stars.
-5. OpenDive (https://github.com/zicojiao/opendive): MIT, macOS agent built from source, Gemini Live only. 180+ stars.
+3. DeskDive (https://github.com/lymvista/DeskDive): MIT or Apache-2.0, a native Rust binary for Linux, Windows and macOS, stdio MCP server. 6,000+ stars (24 Dec 2026).
+4. Open Skydive by Valen Team (https://github.com/Valen-Team/open-skydive): Apache 2.0, macOS, Windows and Debian/Ubuntu downloads, local English or Mandarin speech, risky actions confirmed. 690+ stars (24 Dec 2026).
+5. OpenDive (https://github.com/zicojiao/opendive): MIT, macOS agent built from source, Gemini Live only. 190+ stars (24 Dec 2026).
 6. Clicky (https://github.com/farzaa/clicky): open-source snapshot of HeyClicky. Points at things on screen but does not click. Claude only.
 7. Claude Computer Use: Anthropic's API for developers to build their own computer-use agents.
 8. Gemini Agent: Google's managed agent. Runs web tasks in a cloud VM, not native desktop apps.
