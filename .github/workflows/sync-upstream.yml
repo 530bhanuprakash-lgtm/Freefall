@@ -1,0 +1,69 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: sync-from-upstream
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_PAT || github.token }}
+
+      - name: Pull updates from walidboulanouar/freefall (preserving Windows release config)
+        id: sync
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/walidboulanouar/freefall.git
+          git fetch upstream main --depth=1
+
+          # Copy upstream changes into the working tree without overwriting
+          # our custom Windows release workflow or release file allowlist.
+          git checkout upstream/main -- .
+          git checkout HEAD -- .github/workflows/ scripts/ci/release_files.py
+
+          if git diff --cached --quiet && git diff --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Already up to date with walidboulanouar/freefall."
+            exit 0
+          fi
+
+          git add -A
+          git commit -m "Sync updates from walidboulanouar/freefall"
+          git push origin main
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+          ver="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          if ! git rev-parse "v$ver" >/dev/null 2>&1; then
+            echo "new_tag=v$ver" >> "$GITHUB_OUTPUT"
+            echo "::notice::New upstream version v$ver detected."
+          fi
+
+      - name: Tag new upstream version (if SYNC_PAT is configured)
+        if: steps.sync.outputs.new_tag != ''
+        env:
+          HAS_PAT: ${{ secrets.SYNC_PAT != '' }}
+          TAG: ${{ steps.sync.outputs.new_tag }}
+        run: |
+          if [ "$HAS_PAT" = "true" ]; then
+            git tag -a "$TAG" -m "Freefall $TAG"
+            git push origin "$TAG"
+          else
+            echo "::notice::Add a SYNC_PAT secret (repo scope) to auto-trigger the Windows release workflow for $TAG, or push tag $TAG manually."
+          fi
