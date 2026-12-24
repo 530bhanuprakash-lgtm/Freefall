@@ -2,7 +2,7 @@ name: Sync Upstream
 
 on:
   schedule:
-    - cron: "0 0 * * *"
+    - cron: "0 */6 * * *"
   workflow_dispatch:
 
 permissions:
@@ -33,9 +33,9 @@ jobs:
           git fetch upstream main --depth=1
 
           # Copy upstream changes into the working tree without overwriting
-          # our custom Windows release workflow or release file allowlist.
-          git checkout upstream/main -- .
-          git checkout HEAD -- .github/workflows/ scripts/ci/release_files.py
+          # or adding workflow files (preserves our Windows release setup and
+          # avoids GITHUB_TOKEN workflow-push restrictions).
+          git checkout upstream/main -- . ':!.github/workflows' ':!scripts/ci/release_files.py'
 
           if git diff --cached --quiet && git diff --quiet; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
