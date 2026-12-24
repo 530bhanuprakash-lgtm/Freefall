@@ -53,6 +53,7 @@ jobs:
   dmg:
     name: dmg
     needs: version
+    if: false
     runs-on: macos-latest
     timeout-minutes: 90
     # The signing and notary secrets live in this environment only (Settings,
@@ -249,13 +250,13 @@ jobs:
           retention-days: 7
 
   release:
-    name: draft-release
-    needs: [version, dmg, appimage, msi]
+    name: publish-release
+    needs: [version, appimage, msi]
     if: ${{ !cancelled() && !failure() }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
-      contents: write       # the draft release
+      contents: write       # the release
       id-token: write       # provenance signing
       attestations: write   # provenance storage
     steps:
@@ -304,11 +305,10 @@ jobs:
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
         with:
           subject-path: dist/*
-      - name: Draft release (never published here)
+      - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        # Uploads only into a draft: a release that is already published is never changed.
         # The notes are docs/release-notes/<tag>.md when the tree has it (written
         # for the release), else GitHub's generated list of merged pull requests.
         run: |
@@ -318,8 +318,11 @@ jobs:
           case "$d" in
             true)
               gh release upload "$TAG" dist/* --clobber
+              if [ -f "$notes" ]; then gh release edit "$TAG" --notes-file "$notes" --draft=false; else gh release edit "$TAG" --draft=false; fi
+              ;;
+            false)
+              gh release upload "$TAG" dist/* --clobber
               if [ -f "$notes" ]; then gh release edit "$TAG" --notes-file "$notes"; fi
               ;;
-            none) gh release create "$TAG" dist/* --draft --verify-tag "${how[@]}" --title "Freefall $TAG" ;;
-            *) echo "::error::$TAG is already published; not uploading"; exit 1 ;;
+            none) gh release create "$TAG" dist/* --verify-tag "${how[@]}" --title "Freefall $TAG" ;;
           esac
