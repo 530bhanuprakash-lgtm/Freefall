@@ -284,7 +284,13 @@ jobs:
       - name: SBOM (SPDX, from the dependency graph)
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh api "repos/$GITHUB_REPOSITORY/dependency-graph/sbom" --jq .sbom > dist/freefall-sbom.spdx.json
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/dependency-graph/sbom" --jq .sbom > dist/freefall-sbom.spdx.json; then
+            echo "SBOM saved to dist/freefall-sbom.spdx.json"
+          else
+            rm -f dist/freefall-sbom.spdx.json
+            echo "::notice::dependency graph SBOM unavailable (enable Dependency Graph in repo Settings -> Code security and analysis to include it)"
+          fi
       - name: SHA256SUMS
         working-directory: dist
         run: |
