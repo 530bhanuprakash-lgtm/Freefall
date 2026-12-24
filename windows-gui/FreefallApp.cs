@@ -2,9 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Speech.Recognition;
+using System.Speech.Synthesis;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -18,8 +22,26 @@ namespace FreefallGui
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new MainForm());
+            Application.Run(new CompanionForm());
         }
+    }
+
+    enum AgentMode
+    {
+        DryRun,
+        Guide,
+        Background,
+        Drive
+    }
+
+    enum CompanionState
+    {
+        Starting,
+        Ready,
+        Listening,
+        Thinking,
+        Acting,
+        Error
     }
 
     class ProviderPreset
@@ -30,15 +52,242 @@ namespace FreefallGui
         public override string ToString() { return DisplayName; }
     }
 
-    public class MainForm : Form
+    static class SettingsStore
     {
-        private static readonly Color BgDark = Color.FromArgb(18, 20, 26);
-        private static readonly Color BgPanel = Color.FromArgb(26, 29, 38);
-        private static readonly Color BgInput = Color.FromArgb(34, 38, 50);
-        private static readonly Color Accent = Color.FromArgb(59, 130, 246);
+        private static readonly string Dir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Freefall");
+        private static readonly string FilePath = Path.Combine(Dir, "settings.dat");
+
+        public static string Provider = "gemini:gemini-3.1-flash-lite";
+        public static string ActiveEnvKey = "GEMINI_API_KEY";
+        public static int TimeoutSeconds = 120;
+        public static bool SpeakReplies = false;
+        public static bool AlwaysOnTop = true;
+        public static string PrivateApp = "";
+        public static Dictionary<string, string> Keys = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        public static void Load()
+        {
+            try
+            {
+                if (File.Exists(FilePath))
+                {
+                    byte[] enc = File.ReadAllBytes(FilePath);
+                    byte[] raw = ProtectedData.Unprotect(enc, null, DataProtectionScope.CurrentUser);
+                    string text = Encoding.UTF8.GetString(raw);
+                    foreach (string line in text.Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        int eq = line.IndexOf('=');
+                        if (eq <= 0) continue;
+                        string k = line.Substring(0, eq).Trim();
+                        string v = line.Substring(eq + 1).Trim();
+                        if (k == "PROVIDER" && !string.IsNullOrEmpty(v)) Provider = v;
+                        else if (k == "ACTIVE_ENV_KEY" && !string.IsNullOrEmpty(v)) ActiveEnvKey = v;
+                        else if (k == "TIMEOUT_SECONDS") { int t; if (int.TryParse(v, out t) && t >= 15 && t <= 900) TimeoutSeconds = t; }
+                        else if (k == "SPEAK_REPLIES") SpeakReplies = v == "1";
+                        else if (k == "ALWAYS_ON_TOP") AlwaysOnTop = v != "0";
+                        else if (k == "PRIVATE_APP") PrivateApp = v;
+                        else if (k.StartsWith("KEY:")) Keys[k.Substring(4)] = v;
+                    }
+                }
+            }
+            catch { }
+
+            // Fallback to existing Windows User environment variables so preconfigured keys work immediately.
+            string envProv = GetEnvFallback("FREEFALL_PROVIDER");
+            if (!string.IsNullOrWhiteSpace(envProv) && !File.Exists(FilePath))
+                Provider = envProv;
+
+            string[] known = { "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY" };
+            foreach (string name in known)
+            {
+                if (!Keys.ContainsKey(name) || string.IsNullOrWhiteSpace(Keys[name]))
+                {
+                    string val = GetEnvFallback(name);
+                    if (!string.IsNullOrWhiteSpace(val))
+                        Keys[name] = val;
+                }
+            }
+        }
+
+        public static void Save()
+        {
+            try
+            {
+                if (!Directory.Exists(Dir)) Directory.CreateDirectory(Dir);
+                var sb = new StringBuilder();
+                sb.Append("PROVIDER=").Append(Provider ?? "").Append('\n');
+                sb.Append("ACTIVE_ENV_KEY=").Append(ActiveEnvKey ?? "").Append('\n');
+                sb.Append("TIMEOUT_SECONDS=").Append(TimeoutSeconds).Append('\n');
+                sb.Append("SPEAK_REPLIES=").Append(SpeakReplies ? "1" : "0").Append('\n');
+                sb.Append("ALWAYS_ON_TOP=").Append(AlwaysOnTop ? "1" : "0").Append('\n');
+                sb.Append("PRIVATE_APP=").Append(PrivateApp ?? "").Append('\n');
+                foreach (var kv in Keys)
+                {
+                    if (!string.IsNullOrWhiteSpace(kv.Value))
+                        sb.Append("KEY:").Append(kv.Key).Append('=').Append(kv.Value).Append('\n');
+                }
+                byte[] raw = Encoding.UTF8.GetBytes(sb.ToString());
+                byte[] enc = ProtectedData.Protect(raw, null, DataProtectionScope.CurrentUser);
+                File.WriteAllBytes(FilePath, enc);
+            }
+            catch { }
+        }
+
+        public static string GetKey(string envName)
+        {
+            string v;
+            if (Keys.TryGetValue(envName, out v) && !string.IsNullOrWhiteSpace(v)) return v;
+            return GetEnvFallback(envName);
+        }
+
+        public static bool HasAnyKey()
+        {
+            string[] known = { "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY" };
+            foreach (string k in known)
+                if (!string.IsNullOrWhiteSpace(GetKey(k))) return true;
+            return false;
+        }
+
+        private static string GetEnvFallback(string name)
+        {
+            string v = Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.User);
+            if (!string.IsNullOrEmpty(v)) return v;
+            return Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.Process) ?? "";
+        }
+    }
+
+    /// <summary>
+    /// Click-through floating badge near the real Windows cursor that shows
+    /// when Freefall is Listening, Thinking, or actively controlling the desktop.
+    /// </summary>
+    public class CursorBadgeForm : Form
+    {
+        private const int WS_EX_LAYERED = 0x80000;
+        private const int WS_EX_TRANSPARENT = 0x20;
+        private const int WS_EX_TOOLWINDOW = 0x80;
+        private const int WS_EX_NOACTIVATE = 0x08000000;
+
+        private readonly System.Windows.Forms.Timer followTimer;
+        private string badgeText = "";
+        private Color badgeColor = Color.FromArgb(59, 130, 246);
+        private float pulsePhase = 0f;
+
+        public CursorBadgeForm()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            DoubleBuffered = true;
+            BackColor = Color.Magenta;
+            TransparencyKey = Color.Magenta;
+            Size = new Size(176, 36);
+            StartPosition = FormStartPosition.Manual;
+
+            followTimer = new System.Windows.Forms.Timer { Interval = 25 };
+            followTimer.Tick += (s, e) =>
+            {
+                Point p = Cursor.Position;
+                Location = new Point(p.X + 18, p.Y + 18);
+                pulsePhase += 0.22f;
+                Invalidate();
+            };
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+                return cp;
+            }
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        public void ShowState(string text, Color color)
+        {
+            badgeText = text;
+            badgeColor = color;
+            if (!Visible)
+            {
+                Point p = Cursor.Position;
+                Location = new Point(p.X + 18, p.Y + 18);
+                Show();
+            }
+            if (!followTimer.Enabled) followTimer.Start();
+            Invalidate();
+        }
+
+        public void HideBadge()
+        {
+            followTimer.Stop();
+            if (Visible) Hide();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Color.Magenta);
+
+            var rect = new Rectangle(2, 2, Width - 5, Height - 5);
+            using (var path = RoundedRect(rect, 15))
+            using (var bg = new SolidBrush(Color.FromArgb(232, 18, 20, 28)))
+            using (var border = new Pen(Color.FromArgb(190, badgeColor), 1.5f))
+            {
+                g.FillPath(bg, path);
+                g.DrawPath(border, path);
+            }
+
+            float pulse = (float)(Math.Sin(pulsePhase) * 2.0 + 2.0);
+            var dotRect = new RectangleF(13 - pulse / 2f, 13 - pulse / 2f, 10 + pulse, 10 + pulse);
+            using (var halo = new SolidBrush(Color.FromArgb(70, badgeColor)))
+                g.FillEllipse(halo, dotRect);
+            using (var dot = new SolidBrush(badgeColor))
+                g.FillEllipse(dot, 13, 13, 10, 10);
+
+            using (var font = new Font("Segoe UI", 8.5f, FontStyle.Bold))
+            using (var brush = new SolidBrush(Color.FromArgb(245, 247, 250)))
+            {
+                g.DrawString(badgeText, font, brush, 30, 10);
+            }
+        }
+
+        private static GraphicsPath RoundedRect(Rectangle bounds, int radius)
+        {
+            int d = radius * 2;
+            var path = new GraphicsPath();
+            path.AddArc(bounds.X, bounds.Y, d, d, 180, 90);
+            path.AddArc(bounds.Right - d, bounds.Y, d, d, 270, 90);
+            path.AddArc(bounds.Right - d, bounds.Bottom - d, d, d, 0, 90);
+            path.AddArc(bounds.X, bounds.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+    }
+
+    public class CompanionForm : Form
+    {
+        [DllImport("user32.dll")]
+        private static extern bool ReleaseCapture();
+        [DllImport("user32.dll")]
+        private static extern int SendMessage(IntPtr hWnd, int msg, int wParam, int lParam);
+        private const int WM_NCLBUTTONDOWN = 0xA1;
+        private const int HT_CAPTION = 0x2;
+
+        // Visual palette inspired by the macOS Freefall popover.
+        private static readonly Color BgRoot = Color.FromArgb(18, 20, 27);
+        private static readonly Color BgCard = Color.FromArgb(27, 30, 40);
+        private static readonly Color BgInput = Color.FromArgb(35, 39, 52);
+        private static readonly Color BorderSubtle = Color.FromArgb(52, 58, 76);
+        private static readonly Color AccentBlue = Color.FromArgb(59, 130, 246);
         private static readonly Color AccentGreen = Color.FromArgb(34, 197, 94);
         private static readonly Color AccentAmber = Color.FromArgb(245, 158, 11);
         private static readonly Color AccentRed = Color.FromArgb(239, 68, 68);
+        private static readonly Color AccentPurple = Color.FromArgb(168, 85, 247);
         private static readonly Color TextPrimary = Color.FromArgb(241, 245, 249);
         private static readonly Color TextMuted = Color.FromArgb(148, 163, 184);
 
@@ -51,294 +300,587 @@ namespace FreefallGui
         private Process brainProcess;
         private Process clientProcess;
         private bool isClosing;
+        private bool driveAuthorized;
+        private bool screenConsentAccepted;
+        private bool collapsed;
+        private bool detailsVisible;
+        private AgentMode currentMode = AgentMode.DryRun;
 
-        private Label statusDot;
-        private Label statusLabel;
-        private Label providerBadge;
+        private SpeechRecognitionEngine recognizer;
+        private SpeechSynthesizer synthesizer;
+        private bool isListening;
+
+        private CursorBadgeForm cursorBadge;
+        private readonly List<string> recentTasks = new List<string>();
+
+        // UI Controls
+        private Panel headerPanel;
+        private Label lblTitle;
+        private Label lblStatusDot;
+        private Label lblStatusText;
+        private Button btnPin;
+        private Button btnCollapse;
+        private Button btnClose;
+
+        private Panel bodyPanel;
+        private Label lblProvider;
+        private TextBox txtAsk;
+        private Button btnMic;
+        private Button btnSend;
+        private Button btnStop;
+
+        private Button btnModeDry;
+        private Button btnModeGuide;
+        private Button btnModeBg;
+        private Button btnModeDrive;
+
+        private Panel answerCard;
+        private Label lblAnswerTitle;
+        private Label lblAnswerBody;
+
+        private Panel stepCard;
+        private Label lblStepTitle;
+        private Label lblStepBody;
+
+        private ListBox lstRecent;
+        private Button btnToggleLog;
         private Button btnSettings;
         private RichTextBox logBox;
-        private Panel headerPanel;
-        private Panel footerPanel;
-        private TextBox taskInput;
-        private Button btnRun;
-        private Button btnStop;
-        private bool consentedScreenShare;
+        private Panel logPanel;
 
-        public MainForm()
+        public CompanionForm()
         {
+            SettingsStore.Load();
             baseDir = AppDomain.CurrentDomain.BaseDirectory;
             clientExe = Path.Combine(baseDir, "bin", "freefall-windows.exe");
             brainPython = Path.Combine(baseDir, "brain", "python", "python.exe");
+            cursorBadge = new CursorBadgeForm();
+
+            try { synthesizer = new SpeechSynthesizer(); } catch { synthesizer = null; }
 
             BuildUI();
-            Shown += OnFormShown;
+            ApplyModeButtons();
+            PlaceNearTopRight();
+
+            Shown += OnShown;
             FormClosing += OnFormClosing;
+        }
+
+        private void PlaceNearTopRight()
+        {
+            Rectangle area = Screen.PrimaryScreen.WorkingArea;
+            Location = new Point(area.Right - Width - 20, area.Top + 20);
+        }
+
+        private void EnableDrag(Control c)
+        {
+            c.MouseDown += (s, e) =>
+            {
+                if (e.Button == MouseButtons.Left)
+                {
+                    ReleaseCapture();
+                    SendMessage(Handle, WM_NCLBUTTONDOWN, HT_CAPTION, 0);
+                }
+            };
         }
 
         private void BuildUI()
         {
             Text = "Freefall";
-            MinimumSize = new Size(760, 520);
-            Size = new Size(920, 620);
-            StartPosition = FormStartPosition.CenterScreen;
-            BackColor = BgDark;
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            Width = 396;
+            Height = 520;
+            BackColor = BgRoot;
             ForeColor = TextPrimary;
-            Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
+            Font = new Font("Segoe UI", 9.0f, FontStyle.Regular);
+            TopMost = SettingsStore.AlwaysOnTop;
+            ShowInTaskbar = true;
 
-            // Header panel
+            // Header
             headerPanel = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = 64,
-                BackColor = BgPanel,
-                Padding = new Padding(16, 10, 16, 10)
+                Height = 50,
+                BackColor = BgCard
             };
-            var header = headerPanel;
+            EnableDrag(headerPanel);
 
-            var title = new Label
+            lblTitle = new Label
             {
                 Text = "Freefall",
-                Font = new Font("Segoe UI", 16f, FontStyle.Bold),
+                Font = new Font("Segoe UI", 12.5f, FontStyle.Bold),
                 ForeColor = TextPrimary,
                 AutoSize = true,
-                Location = new Point(16, 10)
+                Location = new Point(14, 13)
             };
+            EnableDrag(lblTitle);
 
-            var subtitle = new Label
-            {
-                Text = "Windows Preview  •  Dry-run mode (plans tasks without clicking or typing)",
-                Font = new Font("Segoe UI", 8.5f, FontStyle.Regular),
-                ForeColor = TextMuted,
-                AutoSize = true,
-                Location = new Point(18, 38)
-            };
-
-            statusDot = new Label
+            lblStatusDot = new Label
             {
                 Text = "●",
-                Font = new Font("Segoe UI", 11f, FontStyle.Bold),
+                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
                 ForeColor = AccentAmber,
                 AutoSize = true,
-                Anchor = AnchorStyles.Top | AnchorStyles.Right,
-                Location = new Point(560, 14)
+                Location = new Point(92, 16)
             };
+            EnableDrag(lblStatusDot);
 
-            statusLabel = new Label
+            lblStatusText = new Label
             {
                 Text = "Starting...",
-                Font = new Font("Segoe UI", 9f, FontStyle.Bold),
-                ForeColor = TextPrimary,
-                AutoSize = false,
-                Size = new Size(120, 20),
-                Anchor = AnchorStyles.Top | AnchorStyles.Right,
-                Location = new Point(580, 15)
-            };
-
-            providerBadge = new Label
-            {
-                Text = "",
-                Font = new Font("Segoe UI", 8f, FontStyle.Regular),
+                Font = new Font("Segoe UI", 8.5f, FontStyle.Regular),
                 ForeColor = TextMuted,
                 AutoSize = false,
-                Size = new Size(210, 18),
-                TextAlign = ContentAlignment.MiddleRight,
-                Anchor = AnchorStyles.Top | AnchorStyles.Right,
-                Location = new Point(560, 38)
+                Size = new Size(160, 18),
+                Location = new Point(108, 17)
+            };
+            EnableDrag(lblStatusText);
+
+            btnPin = MakeHeaderButton("Pin", 280, 42);
+            btnPin.ForeColor = TopMost ? AccentBlue : TextMuted;
+            btnPin.Click += (s, e) =>
+            {
+                TopMost = !TopMost;
+                SettingsStore.AlwaysOnTop = TopMost;
+                SettingsStore.Save();
+                btnPin.ForeColor = TopMost ? AccentBlue : TextMuted;
             };
 
+            btnCollapse = MakeHeaderButton("–", 326, 30);
+            btnCollapse.Click += (s, e) => ToggleCollapse();
+
+            btnClose = MakeHeaderButton("×", 360, 30);
+            btnClose.Click += (s, e) => Close();
+
+            headerPanel.Controls.AddRange(new Control[] { lblTitle, lblStatusDot, lblStatusText, btnPin, btnCollapse, btnClose });
+
+            // Main body
+            bodyPanel = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = BgRoot,
+                Padding = new Padding(12, 10, 12, 10)
+            };
+
+            lblProvider = new Label
+            {
+                Text = SettingsStore.Provider,
+                Font = new Font("Segoe UI", 7.75f, FontStyle.Regular),
+                ForeColor = TextMuted,
+                Location = new Point(14, 8),
+                Size = new Size(368, 16)
+            };
+
+            // Ask row: TextBox + Mic + Send
+            txtAsk = new TextBox
+            {
+                Location = new Point(14, 28),
+                Size = new Size(258, 28),
+                BackColor = BgInput,
+                ForeColor = TextPrimary,
+                BorderStyle = BorderStyle.FixedSingle,
+                Font = new Font("Segoe UI", 9.75f, FontStyle.Regular)
+            };
+            txtAsk.KeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.Enter && !e.Shift)
+                {
+                    e.SuppressKeyPress = true;
+                    RunTask(txtAsk.Text.Trim());
+                }
+            };
+
+            btnMic = new Button
+            {
+                Text = "Mic",
+                Location = new Point(278, 27),
+                Size = new Size(46, 27),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = BgInput,
+                ForeColor = TextPrimary,
+                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
+                Cursor = Cursors.Hand
+            };
+            btnMic.FlatAppearance.BorderColor = BorderSubtle;
+            btnMic.Click += (s, e) => ToggleVoice();
+
+            btnSend = new Button
+            {
+                Text = "Go",
+                Location = new Point(330, 27),
+                Size = new Size(52, 27),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = AccentBlue,
+                ForeColor = Color.White,
+                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
+                Cursor = Cursors.Hand,
+                Enabled = false
+            };
+            btnSend.FlatAppearance.BorderSize = 0;
+            btnSend.Click += (s, e) => RunTask(txtAsk.Text.Trim());
+
+            btnStop = new Button
+            {
+                Text = "Stop (Esc ×2)",
+                Location = new Point(14, 62),
+                Size = new Size(368, 26),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(65, 28, 32),
+                ForeColor = Color.FromArgb(252, 165, 165),
+                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
+                Cursor = Cursors.Hand,
+                Visible = false
+            };
+            btnStop.FlatAppearance.BorderColor = AccentRed;
+            btnStop.Click += (s, e) => StopEverything();
+
+            // Mode switcher row
+            btnModeDry = MakeModeButton("Dry-run", 14, 92, 86, () => SelectMode(AgentMode.DryRun));
+            btnModeGuide = MakeModeButton("Guide", 106, 92, 76, () => SelectMode(AgentMode.Guide));
+            btnModeBg = MakeModeButton("Background", 188, 92, 102, () => SelectMode(AgentMode.Background));
+            btnModeDrive = MakeModeButton("Drive", 296, 92, 86, () => SelectMode(AgentMode.Drive));
+
+            // Answer card
+            answerCard = new Panel
+            {
+                Location = new Point(14, 128),
+                Size = new Size(368, 94),
+                BackColor = BgCard
+            };
+            lblAnswerTitle = new Label
+            {
+                Text = "Answer",
+                Font = new Font("Segoe UI", 8f, FontStyle.Bold),
+                ForeColor = TextMuted,
+                Location = new Point(10, 7),
+                AutoSize = true
+            };
+            lblAnswerBody = new Label
+            {
+                Text = "Type a request or click Mic to talk. Pick Drive mode for real mouse & keyboard control.",
+                Font = new Font("Segoe UI", 8.8f, FontStyle.Regular),
+                ForeColor = TextPrimary,
+                Location = new Point(10, 26),
+                Size = new Size(348, 60)
+            };
+            answerCard.Controls.AddRange(new Control[] { lblAnswerTitle, lblAnswerBody });
+
+            // Current step card
+            stepCard = new Panel
+            {
+                Location = new Point(14, 230),
+                Size = new Size(368, 68),
+                BackColor = BgCard
+            };
+            lblStepTitle = new Label
+            {
+                Text = "Activity",
+                Font = new Font("Segoe UI", 8f, FontStyle.Bold),
+                ForeColor = TextMuted,
+                Location = new Point(10, 7),
+                AutoSize = true
+            };
+            lblStepBody = new Label
+            {
+                Text = "Waiting for brain...",
+                Font = new Font("Consolas", 8.25f, FontStyle.Regular),
+                ForeColor = TextMuted,
+                Location = new Point(10, 26),
+                Size = new Size(348, 36)
+            };
+            stepCard.Controls.AddRange(new Control[] { lblStepTitle, lblStepBody });
+
+            // Recent tasks
+            var lblRecent = new Label
+            {
+                Text = "Recent",
+                Font = new Font("Segoe UI", 8f, FontStyle.Bold),
+                ForeColor = TextMuted,
+                Location = new Point(14, 306),
+                AutoSize = true
+            };
+            lstRecent = new ListBox
+            {
+                Location = new Point(14, 326),
+                Size = new Size(368, 92),
+                BackColor = BgCard,
+                ForeColor = TextPrimary,
+                BorderStyle = BorderStyle.None,
+                Font = new Font("Segoe UI", 8.5f, FontStyle.Regular)
+            };
+            lstRecent.DoubleClick += (s, e) =>
+            {
+                if (lstRecent.SelectedItem != null)
+                {
+                    txtAsk.Text = lstRecent.SelectedItem.ToString();
+                    RunTask(txtAsk.Text);
+                }
+            };
+
+            // Footer controls
             btnSettings = new Button
             {
                 Text = "Settings / API Key",
-                Size = new Size(128, 34),
-                Anchor = AnchorStyles.Top | AnchorStyles.Right,
-                Location = new Point(760, 15),
+                Location = new Point(14, 428),
+                Size = new Size(160, 30),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = BgInput,
                 ForeColor = TextPrimary,
                 Cursor = Cursors.Hand
             };
-            btnSettings.FlatAppearance.BorderColor = Color.FromArgb(60, 68, 86);
+            btnSettings.FlatAppearance.BorderColor = BorderSubtle;
             btnSettings.Click += (s, e) => OpenSettings();
 
-            header.Controls.Add(title);
-            header.Controls.Add(subtitle);
-            header.Controls.Add(statusDot);
-            header.Controls.Add(statusLabel);
-            header.Controls.Add(providerBadge);
-            header.Controls.Add(btnSettings);
+            btnToggleLog = new Button
+            {
+                Text = "Show Brain Log",
+                Location = new Point(242, 428),
+                Size = new Size(140, 30),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = BgInput,
+                ForeColor = TextMuted,
+                Cursor = Cursors.Hand
+            };
+            btnToggleLog.FlatAppearance.BorderColor = BorderSubtle;
+            btnToggleLog.Click += (s, e) => ToggleLog();
 
-            // Footer input panel
-            footerPanel = new Panel
+            // Collapsible log drawer
+            logPanel = new Panel
             {
                 Dock = DockStyle.Bottom,
-                Height = 68,
-                BackColor = BgPanel,
-                Padding = new Padding(16, 14, 16, 14)
+                Height = 0,
+                BackColor = Color.FromArgb(12, 14, 19),
+                Visible = false
             };
-            var footer = footerPanel;
-
-            taskInput = new TextBox
-            {
-                Location = new Point(16, 18),
-                Size = new Size(500, 30),
-                BackColor = BgInput,
-                ForeColor = TextPrimary,
-                BorderStyle = BorderStyle.FixedSingle,
-                Font = new Font("Segoe UI", 10.5f, FontStyle.Regular)
-            };
-            taskInput.KeyDown += (s, e) =>
-            {
-                if (e.KeyCode == Keys.Enter && !e.Shift)
-                {
-                    e.SuppressKeyPress = true;
-                    RunTask();
-                }
-            };
-
-            btnRun = new Button
-            {
-                Text = "Run",
-                Size = new Size(80, 32),
-                Location = new Point(528, 17),
-                FlatStyle = FlatStyle.Flat,
-                BackColor = Accent,
-                ForeColor = Color.White,
-                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
-                Cursor = Cursors.Hand,
-                Enabled = false
-            };
-            btnRun.FlatAppearance.BorderSize = 0;
-            btnRun.Click += (s, e) => RunTask();
-
-            btnStop = new Button
-            {
-                Text = "Stop",
-                Size = new Size(76, 32),
-                Location = new Point(616, 17),
-                FlatStyle = FlatStyle.Flat,
-                BackColor = BgInput,
-                ForeColor = TextPrimary,
-                Cursor = Cursors.Hand,
-                Enabled = false
-            };
-            btnStop.FlatAppearance.BorderColor = Color.FromArgb(60, 68, 86);
-            btnStop.Click += (s, e) => StopTask();
-
-            footer.Controls.Add(taskInput);
-            footer.Controls.Add(btnRun);
-            footer.Controls.Add(btnStop);
-
-            // Output log
-            var logWrap = new Panel
-            {
-                Dock = DockStyle.Fill,
-                Padding = new Padding(16, 12, 16, 12),
-                BackColor = BgDark
-            };
-
             logBox = new RichTextBox
             {
                 Dock = DockStyle.Fill,
-                BackColor = Color.FromArgb(13, 15, 20),
-                ForeColor = TextPrimary,
+                BackColor = Color.FromArgb(12, 14, 19),
+                ForeColor = TextMuted,
                 BorderStyle = BorderStyle.None,
                 ReadOnly = true,
-                Font = new Font("Consolas", 9.5f, FontStyle.Regular),
-                ScrollBars = RichTextBoxScrollBars.Vertical
+                Font = new Font("Consolas", 8f, FontStyle.Regular)
             };
-            logWrap.Controls.Add(logBox);
+            logPanel.Controls.Add(logBox);
 
-            Controls.Add(logWrap);
-            Controls.Add(footer);
-            Controls.Add(header);
-
-            Resize += (s, e) => { LayoutHeader(headerPanel); LayoutFooter(footerPanel); };
-            headerPanel.Resize += (s, e) => LayoutHeader(headerPanel);
-            footerPanel.Resize += (s, e) => LayoutFooter(footerPanel);
-            LayoutHeader(headerPanel);
-            LayoutFooter(footerPanel);
-        }
-
-        private void LayoutHeader(Panel header)
-        {
-            if (header == null) return;
-            int right = header.ClientSize.Width - 16;
-            btnSettings.Left = Math.Max(260, right - btnSettings.Width);
-            providerBadge.Left = btnSettings.Left - providerBadge.Width - 12;
-            statusLabel.Left = btnSettings.Left - 126;
-            statusDot.Left = statusLabel.Left - 18;
-        }
-
-        private void LayoutFooter(Panel footer)
-        {
-            if (footer == null) return;
-            int right = footer.ClientSize.Width - 16;
-            btnStop.Left = right - btnStop.Width;
-            btnRun.Left = btnStop.Left - btnRun.Width - 8;
-            taskInput.Left = 16;
-            taskInput.Width = Math.Max(120, btnRun.Left - 24);
-        }
-
-        private void OnFormShown(object sender, EventArgs e)
-        {
-            UpdateProviderBadge();
-            AppendLine("Welcome to Freefall for Windows.", Accent);
-            AppendLine("Type a task below and press Enter (Esc twice stops an active task).", TextMuted);
-            AppendLine("", TextMuted);
-
-            if (!HasAnyApiKey())
+            bodyPanel.Controls.AddRange(new Control[]
             {
-                AppendLine("No API key is configured yet. Click 'Settings / API Key' to add your Google Gemini, OpenRouter, OpenAI, or Anthropic key.", AccentAmber);
-                AppendLine("", TextMuted);
-            }
+                lblProvider, txtAsk, btnMic, btnSend, btnStop,
+                btnModeDry, btnModeGuide, btnModeBg, btnModeDrive,
+                answerCard, stepCard, lblRecent, lstRecent,
+                btnSettings, btnToggleLog
+            });
 
+            Controls.Add(bodyPanel);
+            Controls.Add(logPanel);
+            Controls.Add(headerPanel);
+        }
+
+        private Button MakeHeaderButton(string text, int x, int w)
+        {
+            var b = new Button
+            {
+                Text = text,
+                Location = new Point(x, 11),
+                Size = new Size(w, 28),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = BgCard,
+                ForeColor = TextMuted,
+                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
+                Cursor = Cursors.Hand
+            };
+            b.FlatAppearance.BorderSize = 0;
+            return b;
+        }
+
+        private Button MakeModeButton(string label, int x, int y, int w, Action onClick)
+        {
+            var b = new Button
+            {
+                Text = label,
+                Location = new Point(x, y),
+                Size = new Size(w, 28),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = BgCard,
+                ForeColor = TextMuted,
+                Font = new Font("Segoe UI", 8.25f, FontStyle.Bold),
+                Cursor = Cursors.Hand
+            };
+            b.FlatAppearance.BorderColor = BorderSubtle;
+            b.Click += (s, e) => onClick();
+            return b;
+        }
+
+        private void SelectMode(AgentMode mode)
+        {
+            if (mode == AgentMode.Drive && !driveAuthorized)
+            {
+                var r = MessageBox.Show(
+                    this,
+                    "Drive mode gives Freefall real control of your mouse and keyboard on Windows.\n\n" +
+                    "• Freefall will move your cursor, click, scroll, and type on your screen.\n" +
+                    "• Press Esc twice (or click Stop) at any time to stop immediately.\n" +
+                    "• Moving your mouse or typing takes control back.\n\n" +
+                    "Enable Drive mode for this session?",
+                    "Authorize Drive Mode",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning);
+                if (r != DialogResult.Yes) return;
+                driveAuthorized = true;
+            }
+            if (mode == AgentMode.Background && string.IsNullOrWhiteSpace(SettingsStore.PrivateApp))
+            {
+                MessageBox.Show(
+                    this,
+                    "Background mode acts on one target app (for example: notepad).\n\n" +
+                    "Open Settings / API Key and set 'Background Target App', or switch to Drive mode.",
+                    "Freefall Background Mode",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+                OpenSettings();
+                if (string.IsNullOrWhiteSpace(SettingsStore.PrivateApp)) return;
+            }
+            currentMode = mode;
+            ApplyModeButtons();
+            Log("Mode switched to: " + mode, AccentBlue);
+        }
+
+        private void ApplyModeButtons()
+        {
+            StyleModeBtn(btnModeDry, currentMode == AgentMode.DryRun, AccentBlue);
+            StyleModeBtn(btnModeGuide, currentMode == AgentMode.Guide, AccentPurple);
+            StyleModeBtn(btnModeBg, currentMode == AgentMode.Background, AccentGreen);
+            StyleModeBtn(btnModeDrive, currentMode == AgentMode.Drive, AccentAmber);
+        }
+
+        private static void StyleModeBtn(Button b, bool active, Color activeColor)
+        {
+            b.BackColor = active ? Color.FromArgb(45, activeColor) : BgCard;
+            b.ForeColor = active ? Color.White : TextMuted;
+            b.FlatAppearance.BorderColor = active ? activeColor : BorderSubtle;
+        }
+
+        private void ToggleCollapse()
+        {
+            collapsed = !collapsed;
+            bodyPanel.Visible = !collapsed;
+            logPanel.Visible = !collapsed && detailsVisible;
+            btnCollapse.Text = collapsed ? "+" : "–";
+            Height = collapsed ? 50 : (detailsVisible ? 690 : 520);
+        }
+
+        private void ToggleLog()
+        {
+            detailsVisible = !detailsVisible;
+            logPanel.Visible = detailsVisible && !collapsed;
+            logPanel.Height = detailsVisible ? 170 : 0;
+            btnToggleLog.Text = detailsVisible ? "Hide Brain Log" : "Show Brain Log";
+            if (!collapsed) Height = detailsVisible ? 690 : 520;
+        }
+
+        private void OnShown(object sender, EventArgs e)
+        {
+            lblProvider.Text = SettingsStore.Provider;
+            if (!SettingsStore.HasAnyKey())
+            {
+                SetAnswer("Welcome! Click 'Settings / API Key' below to add your Google Gemini, OpenRouter, OpenAI, or Anthropic key.");
+            }
             StartBrainAsync();
         }
 
-        private void UpdateProviderBadge()
-        {
-            string p = GetUserEnv("FREEFALL_PROVIDER");
-            if (string.IsNullOrWhiteSpace(p)) p = "openrouter:anthropic/claude-haiku-5.5";
-            providerBadge.Text = p;
-        }
-
-        private static string GetUserEnv(string name)
-        {
-            string v = Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.User);
-            if (!string.IsNullOrEmpty(v)) return v;
-            return Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.Process) ?? "";
-        }
-
-        private static bool HasAnyApiKey()
-        {
-            string[] keys = { "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY" };
-            foreach (string k in keys)
-            {
-                if (!string.IsNullOrWhiteSpace(GetUserEnv(k))) return true;
-            }
-            return false;
-        }
-
-        private void SetStatus(string text, Color dotColor, bool canRun)
+        private void SetState(CompanionState state, string text)
         {
             if (isClosing || IsDisposed) return;
             if (InvokeRequired)
             {
-                BeginInvoke(new Action(() => SetStatus(text, dotColor, canRun)));
+                BeginInvoke(new Action(() => SetState(state, text)));
                 return;
             }
-            statusLabel.Text = text;
-            statusDot.ForeColor = dotColor;
-            btnRun.Enabled = canRun && clientProcess == null;
-            btnStop.Enabled = clientProcess != null;
+            lblStatusText.Text = text;
+            switch (state)
+            {
+                case CompanionState.Starting:
+                    lblStatusDot.ForeColor = AccentAmber;
+                    btnSend.Enabled = false;
+                    btnStop.Visible = false;
+                    cursorBadge.HideBadge();
+                    break;
+                case CompanionState.Ready:
+                    lblStatusDot.ForeColor = AccentGreen;
+                    btnSend.Enabled = clientProcess == null;
+                    btnStop.Visible = false;
+                    btnMic.Text = "Mic";
+                    btnMic.BackColor = BgInput;
+                    cursorBadge.HideBadge();
+                    break;
+                case CompanionState.Listening:
+                    lblStatusDot.ForeColor = AccentPurple;
+                    btnMic.Text = "Stop";
+                    btnMic.BackColor = AccentPurple;
+                    btnStop.Visible = true;
+                    cursorBadge.ShowState("Listening...", AccentPurple);
+                    break;
+                case CompanionState.Thinking:
+                    lblStatusDot.ForeColor = AccentBlue;
+                    btnSend.Enabled = false;
+                    btnStop.Visible = true;
+                    cursorBadge.ShowState("Thinking...", AccentBlue);
+                    break;
+                case CompanionState.Acting:
+                    lblStatusDot.ForeColor = AccentAmber;
+                    btnSend.Enabled = false;
+                    btnStop.Visible = true;
+                    cursorBadge.ShowState("Freefall acting", AccentAmber);
+                    break;
+                case CompanionState.Error:
+                    lblStatusDot.ForeColor = AccentRed;
+                    btnSend.Enabled = brainProcess != null && !brainProcess.HasExited;
+                    btnStop.Visible = false;
+                    cursorBadge.HideBadge();
+                    break;
+            }
         }
 
-        private void AppendLine(string line, Color color)
+        private void SetAnswer(string text)
         {
             if (isClosing || IsDisposed) return;
             if (InvokeRequired)
             {
-                BeginInvoke(new Action(() => AppendLine(line, color)));
+                BeginInvoke(new Action(() => SetAnswer(text)));
+                return;
+            }
+            lblAnswerBody.Text = text;
+        }
+
+        private void SetStep(string text)
+        {
+            if (isClosing || IsDisposed) return;
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action(() => SetStep(text)));
+                return;
+            }
+            lblStepBody.Text = text;
+        }
+
+        private void SpeakAsync(string text)
+        {
+            if (!SettingsStore.SpeakReplies || synthesizer == null || string.IsNullOrWhiteSpace(text)) return;
+            try
+            {
+                synthesizer.SpeakAsyncCancelAll();
+                synthesizer.SpeakAsync(text);
+            }
+            catch { }
+        }
+
+        private void Log(string line, Color color)
+        {
+            if (isClosing || IsDisposed) return;
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action(() => Log(line, color)));
                 return;
             }
             logBox.SelectionStart = logBox.TextLength;
@@ -351,10 +893,7 @@ namespace FreefallGui
         private static string GenerateToken()
         {
             byte[] buf = new byte[32];
-            using (var rng = new RNGCryptoServiceProvider())
-            {
-                rng.GetBytes(buf);
-            }
+            using (var rng = new RNGCryptoServiceProvider()) rng.GetBytes(buf);
             var sb = new StringBuilder(64);
             foreach (byte b in buf) sb.Append(b.ToString("x2"));
             return sb.ToString();
@@ -364,13 +903,13 @@ namespace FreefallGui
         {
             if (!File.Exists(brainPython) || !File.Exists(clientExe))
             {
-                SetStatus("Files missing", AccentRed, false);
-                AppendLine("Error: Freefall files are missing from: " + baseDir, AccentRed);
-                AppendLine("Please reinstall Freefall using Freefall-Setup-x64.exe.", TextMuted);
+                SetState(CompanionState.Error, "Files missing");
+                SetStep("Missing Freefall files in " + baseDir);
                 return;
             }
 
-            SetStatus("Starting brain...", AccentAmber, false);
+            SetState(CompanionState.Starting, "Starting brain...");
+            SetStep("Starting local Freefall brain...");
             StopBrain();
             ownerToken = GenerateToken();
 
@@ -389,14 +928,15 @@ namespace FreefallGui
                         RedirectStandardError = true
                     };
 
-                    // Copy latest User environment variables so newly saved keys work without rebooting.
-                    string[] syncVars = { "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY", "FREEFALL_PROVIDER", "FREEFALL_DECIDER", "FREEFALL_STT" };
-                    foreach (string v in syncVars)
+                    string[] envNames = { "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY" };
+                    foreach (string name in envNames)
                     {
-                        string val = GetUserEnv(v);
-                        if (!string.IsNullOrEmpty(val))
-                            psi.EnvironmentVariables[v] = val;
+                        string val = SettingsStore.GetKey(name);
+                        if (!string.IsNullOrWhiteSpace(val))
+                            psi.EnvironmentVariables[name] = val;
                     }
+                    if (!string.IsNullOrWhiteSpace(SettingsStore.Provider))
+                        psi.EnvironmentVariables["FREEFALL_PROVIDER"] = SettingsStore.Provider;
                     psi.EnvironmentVariables["FREEFALL_OWNER_TOKEN"] = ownerToken;
                     psi.EnvironmentVariables["FREEFALL_OWNER_BRAIN"] = "ws://127.0.0.1:" + port + "/v1/session";
 
@@ -404,15 +944,12 @@ namespace FreefallGui
                     proc.OutputDataReceived += (s, ev) =>
                     {
                         if (!string.IsNullOrEmpty(ev.Data))
-                        {
-                            Color c = ev.Data.StartsWith("note:") ? AccentAmber : TextMuted;
-                            AppendLine("[brain] " + ev.Data, c);
-                        }
+                            Log("[brain] " + ev.Data, ev.Data.StartsWith("note:") ? AccentAmber : TextMuted);
                     };
                     proc.ErrorDataReceived += (s, ev) =>
                     {
                         if (!string.IsNullOrEmpty(ev.Data))
-                            AppendLine("[brain] " + ev.Data, AccentRed);
+                            Log("[brain] " + ev.Data, AccentRed);
                     };
 
                     proc.Start();
@@ -443,63 +980,147 @@ namespace FreefallGui
                     if (isClosing) return;
                     if (ready)
                     {
-                        SetStatus("Ready", AccentGreen, true);
-                        AppendLine("", TextMuted);
-                        AppendLine("Freefall brain is ready.", AccentGreen);
-                        AppendLine("", TextMuted);
+                        SetState(CompanionState.Ready, "Ready");
+                        SetStep("Brain connected on 127.0.0.1:" + port);
                     }
                     else
                     {
-                        SetStatus("Brain failed", AccentRed, false);
-                        AppendLine("Error: Brain did not start listening on port " + port + ".", AccentRed);
+                        SetState(CompanionState.Error, "Brain failed");
+                        SetStep("Brain did not start. Click 'Show Brain Log'.");
                     }
                 }
                 catch (Exception ex)
                 {
-                    SetStatus("Error", AccentRed, false);
-                    AppendLine("Error starting brain: " + ex.Message, AccentRed);
+                    SetState(CompanionState.Error, "Error");
+                    SetStep(ex.Message);
+                    Log("Brain error: " + ex.Message, AccentRed);
                 }
             });
         }
 
-        private void RunTask()
+        private void ToggleVoice()
         {
-            string task = taskInput.Text.Trim();
-            if (string.IsNullOrEmpty(task) || clientProcess != null) return;
-            if (!btnRun.Enabled) return;
-
-            if (!consentedScreenShare)
+            if (isListening)
             {
-                string prov = string.IsNullOrWhiteSpace(providerBadge.Text) ? "your configured AI provider" : providerBadge.Text;
-                var answer = MessageBox.Show(
-                    this,
-                    "Freefall will capture a screenshot of your screen and send it (along with your task text) to:\n\n" +
-                    prov + "\n\nDo you allow Freefall to share your screen for tasks in this session?",
-                    "Allow screen sharing?",
-                    MessageBoxButtons.YesNo,
-                    MessageBoxIcon.Question
-                );
-                if (answer != DialogResult.Yes)
+                StopVoice();
+                return;
+            }
+            if (clientProcess != null)
+            {
+                StopEverything();
+                return;
+            }
+            try
+            {
+                if (synthesizer != null) synthesizer.SpeakAsyncCancelAll();
+                if (recognizer == null)
                 {
-                    AppendLine("Task cancelled (screen sharing not allowed).", AccentAmber);
-                    return;
+                    recognizer = new SpeechRecognitionEngine();
+                    recognizer.LoadGrammar(new DictationGrammar());
+                    recognizer.SetInputToDefaultAudioDevice();
+                    recognizer.SpeechRecognized += (s, ev) =>
+                    {
+                        string spoken = ev.Result != null ? ev.Result.Text.Trim() : "";
+                        if (!string.IsNullOrEmpty(spoken))
+                        {
+                            BeginInvoke(new Action(() =>
+                            {
+                                StopVoice();
+                                txtAsk.Text = spoken;
+                                RunTask(spoken);
+                            }));
+                        }
+                    };
+                    recognizer.RecognizeCompleted += (s, ev) =>
+                    {
+                        if (isListening)
+                        {
+                            BeginInvoke(new Action(() =>
+                            {
+                                isListening = false;
+                                SetState(CompanionState.Ready, "Ready");
+                            }));
+                        }
+                    };
                 }
-                consentedScreenShare = true;
+                isListening = true;
+                SetState(CompanionState.Listening, "Listening...");
+                SetStep("Speak your command now...");
+                recognizer.RecognizeAsync(RecognizeMode.Single);
+            }
+            catch (Exception ex)
+            {
+                isListening = false;
+                SetState(CompanionState.Error, "Mic unavailable");
+                SetAnswer("Microphone unavailable: " + ex.Message);
+                Log("Voice error: " + ex.Message, AccentRed);
+            }
+        }
+
+        private void StopVoice()
+        {
+            isListening = false;
+            try { if (recognizer != null) recognizer.RecognizeAsyncCancel(); } catch { }
+            if (clientProcess == null)
+                SetState(CompanionState.Ready, "Ready");
+        }
+
+        private void RunTask(string task)
+        {
+            if (string.IsNullOrWhiteSpace(task) || clientProcess != null) return;
+            StopVoice();
+
+            if (!screenConsentAccepted)
+            {
+                var r = MessageBox.Show(
+                    this,
+                    "Freefall will capture your screen and send it with your request to:\n\n" +
+                    SettingsStore.Provider + "\n\nAllow screen sharing for this session?",
+                    "Allow Screen Sharing?",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question);
+                if (r != DialogResult.Yes) return;
+                screenConsentAccepted = true;
             }
 
-            taskInput.Clear();
-            AppendLine("> " + task, Accent);
-            SetStatus("Running task...", AccentAmber, false);
+            if (currentMode == AgentMode.Drive && !driveAuthorized)
+            {
+                SelectMode(AgentMode.Drive);
+                if (!driveAuthorized) return;
+            }
+
+            txtAsk.Clear();
+            AddRecent(task);
+            SetAnswer("Working on: " + task);
+            SetStep("Connecting to brain (" + currentMode + ")...");
+            SetState(currentMode == AgentMode.Drive ? CompanionState.Acting : CompanionState.Thinking,
+                currentMode == AgentMode.Drive ? "Driving desktop..." : "Thinking...");
+
+            string modeFlag;
+            switch (currentMode)
+            {
+                case AgentMode.Guide: modeFlag = "--mode guide"; break;
+                case AgentMode.Background: modeFlag = "--mode background --private \"" + SettingsStore.PrivateApp.Replace("\"", "") + "\""; break;
+                case AgentMode.Drive: modeFlag = "--mode drive --allow-drive"; break;
+                default: modeFlag = "--mode dry-run"; break;
+            }
+
+            string args = "--yes " + modeFlag +
+                          " --seconds " + SettingsStore.TimeoutSeconds +
+                          " --brain ws://127.0.0.1:" + port + "/v1/session" +
+                          " --text \"" + task.Replace("\"", "'") + "\"";
+
+            Log("> [" + currentMode + "] " + task, AccentBlue);
 
             ThreadPool.QueueUserWorkItem(_ =>
             {
+                string lastSay = "";
                 try
                 {
-                    string safeTask = task.Replace("\"", "'");
                     var psi = new ProcessStartInfo
                     {
                         FileName = clientExe,
-                        Arguments = "--yes --brain ws://127.0.0.1:" + port + "/v1/session --text \"" + safeTask + "\"",
+                        Arguments = args,
                         WorkingDirectory = baseDir,
                         UseShellExecute = false,
                         CreateNoWindow = true,
@@ -511,48 +1132,81 @@ namespace FreefallGui
 
                     var proc = new Process { StartInfo = psi };
                     clientProcess = proc;
-                    BeginInvoke(new Action(() => { btnStop.Enabled = true; btnRun.Enabled = false; }));
 
                     proc.OutputDataReceived += (s, ev) =>
                     {
-                        if (!string.IsNullOrEmpty(ev.Data))
-                            AppendLine(ev.Data, TextPrimary);
+                        if (string.IsNullOrEmpty(ev.Data)) return;
+                        Log(ev.Data, TextPrimary);
+                        if (ev.Data.StartsWith("say:"))
+                        {
+                            string msg = ev.Data.Substring(4).Trim();
+                            lastSay = msg;
+                            SetAnswer(msg);
+                            SpeakAsync(msg);
+                        }
+                        else if (ev.Data.Contains("ok=true") || ev.Data.Contains("ok=false"))
+                        {
+                            SetStep(ev.Data);
+                        }
                     };
                     proc.ErrorDataReceived += (s, ev) =>
                     {
-                        if (!string.IsNullOrEmpty(ev.Data))
-                            AppendLine(ev.Data, AccentRed);
+                        if (string.IsNullOrEmpty(ev.Data)) return;
+                        Log(ev.Data, AccentRed);
+                        SetStep(ev.Data);
                     };
 
                     proc.Start();
                     proc.BeginOutputReadLine();
                     proc.BeginErrorReadLine();
                     proc.WaitForExit();
-                    AppendLine("", TextMuted);
+
+                    if (proc.ExitCode == 0)
+                    {
+                        SetStep("Done.");
+                        if (string.IsNullOrEmpty(lastSay))
+                            SetAnswer("Task finished. Click 'Show Brain Log' for step details.");
+                    }
+                    else
+                    {
+                        SetStep("Stopped (exit " + proc.ExitCode + "). See Brain Log.");
+                    }
                 }
                 catch (Exception ex)
                 {
-                    AppendLine("Error running task: " + ex.Message, AccentRed);
+                    Log("Run error: " + ex.Message, AccentRed);
+                    SetAnswer("Error: " + ex.Message);
                 }
                 finally
                 {
                     clientProcess = null;
-                    SetStatus("Ready", AccentGreen, true);
+                    SetState(CompanionState.Ready, "Ready");
                 }
             });
         }
 
-        private void StopTask()
+        private void AddRecent(string task)
         {
+            recentTasks.Remove(task);
+            recentTasks.Insert(0, task);
+            if (recentTasks.Count > 12) recentTasks.RemoveAt(recentTasks.Count - 1);
+            lstRecent.Items.Clear();
+            foreach (string t in recentTasks) lstRecent.Items.Add(t);
+        }
+
+        private void StopEverything()
+        {
+            StopVoice();
+            try { if (synthesizer != null) synthesizer.SpeakAsyncCancelAll(); } catch { }
             try
             {
                 if (clientProcess != null && !clientProcess.HasExited)
-                {
                     clientProcess.Kill();
-                    AppendLine("Task stopped.", AccentAmber);
-                }
             }
             catch { }
+            SetStep("Stopped by user.");
+            Log("Stopped by user.", AccentAmber);
+            SetState(CompanionState.Ready, "Ready");
         }
 
         private void OpenSettings()
@@ -561,8 +1215,9 @@ namespace FreefallGui
             {
                 if (dlg.ShowDialog(this) == DialogResult.OK)
                 {
-                    UpdateProviderBadge();
-                    AppendLine("Settings saved. Restarting brain with " + providerBadge.Text + "...", Accent);
+                    lblProvider.Text = SettingsStore.Provider;
+                    screenConsentAccepted = false;
+                    Log("Settings saved (DPAPI encrypted). Restarting brain...", AccentBlue);
                     StartBrainAsync();
                 }
             }
@@ -585,8 +1240,11 @@ namespace FreefallGui
         private void OnFormClosing(object sender, FormClosingEventArgs e)
         {
             isClosing = true;
-            StopTask();
+            StopEverything();
             StopBrain();
+            try { if (recognizer != null) recognizer.Dispose(); } catch { }
+            try { if (synthesizer != null) synthesizer.Dispose(); } catch { }
+            try { if (cursorBadge != null) { cursorBadge.HideBadge(); cursorBadge.Dispose(); } } catch { }
         }
     }
 
@@ -596,6 +1254,9 @@ namespace FreefallGui
         private readonly TextBox txtModel;
         private readonly TextBox txtApiKey;
         private readonly Label lblKeyHint;
+        private readonly NumericUpDown numTimeout;
+        private readonly TextBox txtPrivateApp;
+        private readonly CheckBox chkSpeak;
 
         private readonly List<ProviderPreset> presets = new List<ProviderPreset>
         {
@@ -607,42 +1268,42 @@ namespace FreefallGui
 
         public SettingsDialog()
         {
-            Text = "Freefall Settings — API Key & Model";
-            Size = new Size(490, 310);
+            Text = "Freefall Settings";
+            Size = new Size(460, 415);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
             StartPosition = FormStartPosition.CenterParent;
             BackColor = Color.FromArgb(24, 27, 35);
             ForeColor = Color.FromArgb(241, 245, 249);
-            Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
+            Font = new Font("Segoe UI", 9.0f, FontStyle.Regular);
 
-            var lblP = new Label { Text = "AI Provider", Location = new Point(20, 18), AutoSize = true };
+            var lblP = new Label { Text = "AI Provider", Location = new Point(20, 16), AutoSize = true };
             cmbProvider = new ComboBox
             {
-                Location = new Point(20, 40),
-                Size = new Size(430, 28),
+                Location = new Point(20, 36),
+                Size = new Size(404, 26),
                 DropDownStyle = ComboBoxStyle.DropDownList,
                 BackColor = Color.FromArgb(34, 38, 50),
                 ForeColor = Color.White
             };
             foreach (var p in presets) cmbProvider.Items.Add(p);
 
-            var lblM = new Label { Text = "Model ID", Location = new Point(20, 78), AutoSize = true };
+            var lblM = new Label { Text = "Model ID", Location = new Point(20, 72), AutoSize = true };
             txtModel = new TextBox
             {
-                Location = new Point(20, 100),
-                Size = new Size(430, 26),
+                Location = new Point(20, 92),
+                Size = new Size(404, 25),
                 BackColor = Color.FromArgb(34, 38, 50),
                 ForeColor = Color.White,
                 BorderStyle = BorderStyle.FixedSingle
             };
 
-            lblKeyHint = new Label { Text = "API Key", Location = new Point(20, 138), AutoSize = true };
+            lblKeyHint = new Label { Text = "API Key (encrypted locally with Windows DPAPI)", Location = new Point(20, 128), AutoSize = true };
             txtApiKey = new TextBox
             {
-                Location = new Point(20, 160),
-                Size = new Size(430, 26),
+                Location = new Point(20, 148),
+                Size = new Size(404, 25),
                 BackColor = Color.FromArgb(34, 38, 50),
                 ForeColor = Color.White,
                 BorderStyle = BorderStyle.FixedSingle,
@@ -652,17 +1313,49 @@ namespace FreefallGui
             var chkShow = new CheckBox
             {
                 Text = "Show key",
-                Location = new Point(20, 192),
+                Location = new Point(20, 178),
                 AutoSize = true,
                 ForeColor = Color.FromArgb(148, 163, 184)
             };
             chkShow.CheckedChanged += (s, e) => txtApiKey.UseSystemPasswordChar = !chkShow.Checked;
 
+            var lblT = new Label { Text = "Task Timeout (seconds)", Location = new Point(20, 212), AutoSize = true };
+            numTimeout = new NumericUpDown
+            {
+                Location = new Point(20, 232),
+                Size = new Size(120, 25),
+                Minimum = 15,
+                Maximum = 900,
+                Value = Math.Max(15, Math.Min(900, SettingsStore.TimeoutSeconds)),
+                BackColor = Color.FromArgb(34, 38, 50),
+                ForeColor = Color.White
+            };
+
+            var lblBg = new Label { Text = "Background Target App (e.g. notepad)", Location = new Point(160, 212), AutoSize = true };
+            txtPrivateApp = new TextBox
+            {
+                Location = new Point(160, 232),
+                Size = new Size(264, 25),
+                Text = SettingsStore.PrivateApp,
+                BackColor = Color.FromArgb(34, 38, 50),
+                ForeColor = Color.White,
+                BorderStyle = BorderStyle.FixedSingle
+            };
+
+            chkSpeak = new CheckBox
+            {
+                Text = "Speak replies aloud (Windows TTS)",
+                Location = new Point(20, 274),
+                AutoSize = true,
+                Checked = SettingsStore.SpeakReplies,
+                ForeColor = Color.FromArgb(226, 232, 240)
+            };
+
             var btnSave = new Button
             {
                 Text = "Save & Restart Brain",
-                Location = new Point(236, 226),
-                Size = new Size(140, 32),
+                Location = new Point(204, 324),
+                Size = new Size(144, 32),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = Color.FromArgb(59, 130, 246),
                 ForeColor = Color.White,
@@ -675,8 +1368,8 @@ namespace FreefallGui
             var btnCancel = new Button
             {
                 Text = "Cancel",
-                Location = new Point(384, 226),
-                Size = new Size(66, 32),
+                Location = new Point(356, 324),
+                Size = new Size(68, 32),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = Color.FromArgb(34, 38, 50),
                 ForeColor = Color.White,
@@ -685,14 +1378,17 @@ namespace FreefallGui
             };
             btnCancel.FlatAppearance.BorderColor = Color.FromArgb(60, 68, 86);
 
-            Controls.AddRange(new Control[] { lblP, cmbProvider, lblM, txtModel, lblKeyHint, txtApiKey, chkShow, btnSave, btnCancel });
+            Controls.AddRange(new Control[]
+            {
+                lblP, cmbProvider, lblM, txtModel, lblKeyHint, txtApiKey, chkShow,
+                lblT, numTimeout, lblBg, txtPrivateApp, chkSpeak, btnSave, btnCancel
+            });
 
-            string currentProvider = Environment.GetEnvironmentVariable("FREEFALL_PROVIDER", EnvironmentVariableTarget.User) ?? "";
             int idx = 0;
             for (int i = 0; i < presets.Count; i++)
             {
                 string prefix = presets[i].DefaultModel.Split(':')[0] + ":";
-                if (currentProvider.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                if (SettingsStore.Provider.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                 {
                     idx = i;
                     break;
@@ -701,41 +1397,38 @@ namespace FreefallGui
             cmbProvider.SelectedIndexChanged += (s, e) => LoadPreset(false);
             cmbProvider.SelectedIndex = idx;
             LoadPreset(true);
-            if (!string.IsNullOrWhiteSpace(currentProvider))
-                txtModel.Text = currentProvider;
+            if (!string.IsNullOrWhiteSpace(SettingsStore.Provider))
+                txtModel.Text = SettingsStore.Provider;
         }
 
         private void LoadPreset(bool initial)
         {
             var preset = cmbProvider.SelectedItem as ProviderPreset;
             if (preset == null) return;
-            lblKeyHint.Text = "API Key (" + preset.EnvKey + ")";
+            lblKeyHint.Text = "API Key (" + preset.EnvKey + ", encrypted with DPAPI)";
             if (!initial)
                 txtModel.Text = preset.DefaultModel;
-            string existing = Environment.GetEnvironmentVariable(preset.EnvKey, EnvironmentVariableTarget.User) ?? "";
-            txtApiKey.Text = existing;
+            txtApiKey.Text = SettingsStore.GetKey(preset.EnvKey);
         }
 
         private void OnSave(object sender, EventArgs e)
         {
             var preset = cmbProvider.SelectedItem as ProviderPreset;
             if (preset == null) return;
-
             string model = txtModel.Text.Trim();
             string key = txtApiKey.Text.Trim();
-            if (string.IsNullOrEmpty(model))
+            if (string.IsNullOrEmpty(model) || string.IsNullOrEmpty(key))
             {
-                MessageBox.Show(this, "Please enter a model ID.", "Freefall", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, "Please enter both a Model ID and API Key.", "Freefall", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
-            if (string.IsNullOrEmpty(key))
-            {
-                MessageBox.Show(this, "Please enter your " + preset.EnvKey + ".", "Freefall", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
-
-            Environment.SetEnvironmentVariable("FREEFALL_PROVIDER", model, EnvironmentVariableTarget.User);
-            Environment.SetEnvironmentVariable(preset.EnvKey, key, EnvironmentVariableTarget.User);
+            SettingsStore.Provider = model;
+            SettingsStore.ActiveEnvKey = preset.EnvKey;
+            SettingsStore.Keys[preset.EnvKey] = key;
+            SettingsStore.TimeoutSeconds = (int)numTimeout.Value;
+            SettingsStore.PrivateApp = txtPrivateApp.Text.Trim();
+            SettingsStore.SpeakReplies = chkSpeak.Checked;
+            SettingsStore.Save();
             DialogResult = DialogResult.OK;
             Close();
         }

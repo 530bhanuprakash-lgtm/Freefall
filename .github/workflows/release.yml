@@ -241,13 +241,15 @@ jobs:
           New-Item -ItemType Directory -Force -Path out | Out-Null
           Copy-Item "clients/windows/packaging/out/Freefall-$version-x64.msi" out/Freefall-windows-x64.msi
 
-          # Compile native Windows GUI launcher (no PowerShell needed for end users)
+          # Compile native Windows floating companion GUI (no PowerShell needed for end users)
           $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          $speechDll = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WPF\System.Speech.dll"
           $guiSrc = (Resolve-Path "windows-gui\FreefallApp.cs").Path
           $guiOut = Join-Path (Resolve-Path "clients\windows\packaging\out\stage").Path "FreefallApp.exe"
           & $csc /nologo /target:winexe /optimize+ `
             "/out:$guiOut" `
             /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll `
+            /reference:System.Security.dll "/reference:$speechDll" `
             "$guiSrc"
           if ($LASTEXITCODE -ne 0) { throw "FreefallApp.exe compilation failed" }
 

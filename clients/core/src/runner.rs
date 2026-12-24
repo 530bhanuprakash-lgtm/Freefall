@@ -40,6 +40,9 @@ pub struct Args {
     /// Send password manager windows as they are (`--show-password-managers`);
     /// by default every frame blacks them out.
     pub show_password_managers: bool,
+    /// Explicitly authorize Drive mode (real mouse/keyboard control) after
+    /// the user approved the desktop control consent prompt.
+    pub allow_drive: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -49,9 +52,10 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         mode: Mode::DryRun,
         private: None,
         fake: false,
-        seconds: 30,
+        seconds: 120,
         yes: false,
         show_password_managers: false,
+        allow_drive: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -65,20 +69,13 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
             "--show-password-managers" => a.show_password_managers = true,
+            "--allow-drive" => a.allow_drive = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    if a.mode == Mode::Drive && !a.allow_drive {
+        return Err("drive mode needs explicit authorization (--allow-drive) after user consent".into());
     }
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
@@ -91,7 +88,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--show-password-managers]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--allow-drive] [--private NAME] [--seconds N] [--yes] [--show-password-managers]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -225,6 +222,7 @@ pub fn run_with_output(
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    cfg.drive_consent = a.mode == Mode::Drive && a.allow_drive;
     cfg.hide_password_managers = !a.show_password_managers;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
@@ -281,11 +279,33 @@ pub fn run_with_output(
     }
     c.send_text(text)?;
     let start = Instant::now();
-    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
+    let mut printed_results = 0usize;
+    let mut printed_said = 0usize;
+    let outcome = wait_for_task_with_progress(
+        &mut c,
+        Duration::from_secs(a.seconds),
+        || start.elapsed(),
+        &mut |c| {
+            while printed_results < c.results.len() {
+                let r = &c.results[printed_results];
+                output(format!(
+                    "{} ok={} {}",
+                    r.cmd_id,
+                    r.ok,
+                    r.error.as_deref().unwrap_or_default()
+                ));
+                printed_results += 1;
+            }
+            while printed_said < c.said.len() {
+                output(format!("say: {}", c.said[printed_said]));
+                printed_said += 1;
+            }
+        },
+    );
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
-    for r in &c.results {
+    for r in c.results.iter().skip(printed_results) {
         output(format!(
             "{} ok={} {}",
             r.cmd_id,
@@ -293,7 +313,7 @@ pub fn run_with_output(
             r.error.as_deref().unwrap_or_default()
         ));
     }
-    for s in &c.said {
+    for s in c.said.iter().skip(printed_said) {
         output(format!("say: {s}"));
     }
     if c.stopped() {
@@ -337,10 +357,20 @@ pub fn log_lines(prefix: &str, log: impl IntoIterator<Item = String>) -> Vec<Str
 /// pressed Esc twice (their own stop, reported as a line); an error when the
 /// brain stopped it or `budget` ran out. Polls take the remaining budget, so a
 /// huge `--seconds` never overflows an `Instant`.
+#[cfg(test)]
 fn wait_for_task<T: Transport>(
     c: &mut Client<T>,
     budget: Duration,
+    elapsed: impl FnMut() -> Duration,
+) -> Result<(), String> {
+    wait_for_task_with_progress(c, budget, elapsed, &mut |_| {})
+}
+
+fn wait_for_task_with_progress<T: Transport>(
+    c: &mut Client<T>,
+    budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
+    on_progress: &mut impl FnMut(&Client<T>),
 ) -> Result<(), String> {
     let mut last_frame = Duration::ZERO;
     loop {
@@ -350,9 +380,11 @@ fn wait_for_task<T: Transport>(
         }
         c.poll_user()?;
         if c.stopped() {
+            on_progress(c);
             return Ok(());
         }
         let event = c.pump(remaining.min(Duration::from_millis(100)))?;
+        on_progress(c);
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
