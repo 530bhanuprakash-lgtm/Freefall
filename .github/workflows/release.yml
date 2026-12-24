@@ -23,8 +23,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
+  group: release-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: true
 
 env:
   RUST_TOOLCHAIN: "1.98.1"
