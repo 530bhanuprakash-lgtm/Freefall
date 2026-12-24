@@ -182,14 +182,15 @@ namespace FreefallGui
             DoubleBuffered = true;
             BackColor = Color.Magenta;
             TransparencyKey = Color.Magenta;
-            Size = new Size(176, 36);
+            Size = new Size(192, 40);
             StartPosition = FormStartPosition.Manual;
 
-            followTimer = new System.Windows.Forms.Timer { Interval = 25 };
+            followTimer = new System.Windows.Forms.Timer { Interval = 20 };
             followTimer.Tick += (s, e) =>
             {
                 Point p = Cursor.Position;
-                Location = new Point(p.X + 18, p.Y + 18);
+                // Rest offset from macOS Theme.Buddy.restOffset (24, 20)
+                Location = new Point(p.X + 24, p.Y + 20);
                 pulsePhase += 0.22f;
                 Invalidate();
             };
@@ -233,27 +234,57 @@ namespace FreefallGui
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Color.Magenta);
 
-            var rect = new Rectangle(2, 2, Width - 5, Height - 5);
-            using (var path = RoundedRect(rect, 15))
-            using (var bg = new SolidBrush(Color.FromArgb(232, 18, 20, 28)))
-            using (var border = new Pen(Color.FromArgb(190, badgeColor), 1.5f))
+            // DropMark teardrop buddy (macOS Theme.Buddy.size = 28)
+            var dropRect = new RectangleF(4, 6, 26, 26);
+            float pulse = (float)(Math.Sin(pulsePhase) * 2.5 + 2.5);
+            using (var halo = new SolidBrush(Color.FromArgb(65, badgeColor)))
+                g.FillEllipse(halo, dropRect.X - pulse, dropRect.Y - pulse, dropRect.Width + pulse * 2, dropRect.Height + pulse * 2);
+            using (var dropPath = DropShapePath(dropRect))
+            using (var grad = new LinearGradientBrush(dropRect, Color.FromArgb(0xFF, 0x9C, 0x73), badgeColor, 45f))
+            using (var stroke = new Pen(Color.FromArgb(230, 255, 255, 255), 1.4f))
+            {
+                g.FillPath(grad, dropPath);
+                g.DrawPath(stroke, dropPath);
+            }
+
+            // Status pill beside the DropMark
+            var rect = new Rectangle(36, 6, Width - 39, 28);
+            using (var path = RoundedRect(rect, 12))
+            using (var bg = new SolidBrush(Color.FromArgb(238, 0x1D, 0x1F, 0x26)))
+            using (var border = new Pen(Color.FromArgb(140, badgeColor), 1.2f))
             {
                 g.FillPath(bg, path);
                 g.DrawPath(border, path);
             }
 
-            float pulse = (float)(Math.Sin(pulsePhase) * 2.0 + 2.0);
-            var dotRect = new RectangleF(13 - pulse / 2f, 13 - pulse / 2f, 10 + pulse, 10 + pulse);
-            using (var halo = new SolidBrush(Color.FromArgb(70, badgeColor)))
-                g.FillEllipse(halo, dotRect);
-            using (var dot = new SolidBrush(badgeColor))
-                g.FillEllipse(dot, 13, 13, 10, 10);
-
             using (var font = new Font("Segoe UI", 8.5f, FontStyle.Bold))
-            using (var brush = new SolidBrush(Color.FromArgb(245, 247, 250)))
+            using (var brush = new SolidBrush(Color.FromArgb(0xF3, 0xF4, 0xF7)))
             {
-                g.DrawString(badgeText, font, brush, 30, 10);
+                g.DrawString(badgeText, font, brush, 48, 12);
             }
+        }
+
+        public static GraphicsPath DropShapePath(RectangleF b)
+        {
+            var path = new GraphicsPath();
+            float x = b.X, y = b.Y, w = b.Width, h = b.Height;
+            path.AddBezier(
+                x + w * 0.14f, y + h * 0.14f,
+                x + w * 0.55f, y + h * 0.02f,
+                x + w * 0.98f, y + h * 0.35f,
+                x + w * 0.86f, y + h * 0.72f);
+            path.AddBezier(
+                x + w * 0.86f, y + h * 0.72f,
+                x + w * 0.72f, y + h * 1.02f,
+                x + w * 0.25f, y + h * 0.96f,
+                x + w * 0.14f, y + h * 0.62f);
+            path.AddBezier(
+                x + w * 0.14f, y + h * 0.62f,
+                x + w * 0.05f, y + h * 0.40f,
+                x + w * 0.02f, y + h * 0.22f,
+                x + w * 0.14f, y + h * 0.14f);
+            path.CloseFigure();
+            return path;
         }
 
         private static GraphicsPath RoundedRect(Rectangle bounds, int radius)
@@ -278,18 +309,18 @@ namespace FreefallGui
         private const int WM_NCLBUTTONDOWN = 0xA1;
         private const int HT_CAPTION = 0x2;
 
-        // Visual palette inspired by the macOS Freefall popover.
-        private static readonly Color BgRoot = Color.FromArgb(18, 20, 27);
-        private static readonly Color BgCard = Color.FromArgb(27, 30, 40);
-        private static readonly Color BgInput = Color.FromArgb(35, 39, 52);
-        private static readonly Color BorderSubtle = Color.FromArgb(52, 58, 76);
-        private static readonly Color AccentBlue = Color.FromArgb(59, 130, 246);
-        private static readonly Color AccentGreen = Color.FromArgb(34, 197, 94);
-        private static readonly Color AccentAmber = Color.FromArgb(245, 158, 11);
-        private static readonly Color AccentRed = Color.FromArgb(239, 68, 68);
-        private static readonly Color AccentPurple = Color.FromArgb(168, 85, 247);
-        private static readonly Color TextPrimary = Color.FromArgb(241, 245, 249);
-        private static readonly Color TextMuted = Color.FromArgb(148, 163, 184);
+        // Exact macOS Theme.Palette dark tokens (app/Sources/FreefallClient/UI/Theme.swift).
+        private static readonly Color BgRoot = Color.FromArgb(0x1D, 0x1F, 0x26);        // surface
+        private static readonly Color BgCard = Color.FromArgb(0x15, 0x17, 0x1C);        // surfaceSunken
+        private static readonly Color BgInput = Color.FromArgb(0x15, 0x17, 0x1C);       // surfaceSunken
+        private static readonly Color BorderSubtle = Color.FromArgb(0x36, 0x3A, 0x45);  // hairlineStrong approx
+        private static readonly Color AccentBlue = Color.FromArgb(0xFF, 0x72, 0x46);    // canopy
+        private static readonly Color AccentGreen = Color.FromArgb(0x38, 0xC9, 0x8B);   // landed
+        private static readonly Color AccentAmber = Color.FromArgb(0xFF, 0xBB, 0x2E);   // hold
+        private static readonly Color AccentRed = Color.FromArgb(0xFF, 0x55, 0x77);     // cutaway
+        private static readonly Color AccentPurple = Color.FromArgb(0xFF, 0x9C, 0x73);  // canopyHi
+        private static readonly Color TextPrimary = Color.FromArgb(0xF3, 0xF4, 0xF7);   // ink
+        private static readonly Color TextMuted = Color.FromArgb(0xA4, 0xA9, 0xB5);     // ink2
 
         private readonly string baseDir;
         private readonly string clientExe;
@@ -389,7 +420,7 @@ namespace FreefallGui
             Text = "Freefall";
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
-            Width = 396;
+            Width = 360; // Exact macOS PopoverView width (360)
             Height = 520;
             BackColor = BgRoot;
             ForeColor = TextPrimary;
@@ -406,38 +437,58 @@ namespace FreefallGui
             };
             EnableDrag(headerPanel);
 
+            var dropMark = new PictureBox
+            {
+                Location = new Point(14, 16),
+                Size = new Size(18, 18),
+                BackColor = BgCard
+            };
+            dropMark.Paint += (s, e) =>
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                var r = new RectangleF(1, 1, 15, 15);
+                using (var p = CursorBadgeForm.DropShapePath(r))
+                using (var g = new LinearGradientBrush(r, Color.FromArgb(0xFF, 0x9C, 0x73), Color.FromArgb(0xF0, 0x58, 0x2B), 45f))
+                using (var st = new Pen(Color.FromArgb(230, 255, 255, 255), 1.0f))
+                {
+                    e.Graphics.FillPath(g, p);
+                    e.Graphics.DrawPath(st, p);
+                }
+            };
+            EnableDrag(dropMark);
+
             lblTitle = new Label
             {
                 Text = "Freefall",
-                Font = new Font("Segoe UI", 12.5f, FontStyle.Bold),
+                Font = new Font("Segoe UI", 11.5f, FontStyle.Bold),
                 ForeColor = TextPrimary,
                 AutoSize = true,
-                Location = new Point(14, 13)
+                Location = new Point(36, 14)
             };
             EnableDrag(lblTitle);
 
             lblStatusDot = new Label
             {
                 Text = "●",
-                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
                 ForeColor = AccentAmber,
                 AutoSize = true,
-                Location = new Point(92, 16)
+                Location = new Point(112, 17)
             };
             EnableDrag(lblStatusDot);
 
             lblStatusText = new Label
             {
                 Text = "Starting...",
-                Font = new Font("Segoe UI", 8.5f, FontStyle.Regular),
+                Font = new Font("Segoe UI", 8.25f, FontStyle.Regular),
                 ForeColor = TextMuted,
                 AutoSize = false,
-                Size = new Size(160, 18),
-                Location = new Point(108, 17)
+                Size = new Size(125, 18),
+                Location = new Point(127, 17)
             };
             EnableDrag(lblStatusText);
 
-            btnPin = MakeHeaderButton("Pin", 280, 42);
+            btnPin = MakeHeaderButton("Pin", 256, 38);
             btnPin.ForeColor = TopMost ? AccentBlue : TextMuted;
             btnPin.Click += (s, e) =>
             {
@@ -447,13 +498,13 @@ namespace FreefallGui
                 btnPin.ForeColor = TopMost ? AccentBlue : TextMuted;
             };
 
-            btnCollapse = MakeHeaderButton("–", 326, 30);
+            btnCollapse = MakeHeaderButton("–", 296, 28);
             btnCollapse.Click += (s, e) => ToggleCollapse();
 
-            btnClose = MakeHeaderButton("×", 360, 30);
+            btnClose = MakeHeaderButton("×", 326, 28);
             btnClose.Click += (s, e) => Close();
 
-            headerPanel.Controls.AddRange(new Control[] { lblTitle, lblStatusDot, lblStatusText, btnPin, btnCollapse, btnClose });
+            headerPanel.Controls.AddRange(new Control[] { dropMark, lblTitle, lblStatusDot, lblStatusText, btnPin, btnCollapse, btnClose });
 
             // Main body
             bodyPanel = new Panel
@@ -469,18 +520,18 @@ namespace FreefallGui
                 Font = new Font("Segoe UI", 7.75f, FontStyle.Regular),
                 ForeColor = TextMuted,
                 Location = new Point(14, 8),
-                Size = new Size(368, 16)
+                Size = new Size(332, 16)
             };
 
-            // Ask row: TextBox + Mic + Send
+            // Ask row: TextBox + Mic + Send (macOS 360px layout, 14px padding)
             txtAsk = new TextBox
             {
                 Location = new Point(14, 28),
-                Size = new Size(258, 28),
+                Size = new Size(224, 28),
                 BackColor = BgInput,
                 ForeColor = TextPrimary,
                 BorderStyle = BorderStyle.FixedSingle,
-                Font = new Font("Segoe UI", 9.75f, FontStyle.Regular)
+                Font = new Font("Segoe UI", 9.5f, FontStyle.Regular)
             };
             txtAsk.KeyDown += (s, e) =>
             {
@@ -494,22 +545,22 @@ namespace FreefallGui
             btnMic = new Button
             {
                 Text = "Mic",
-                Location = new Point(278, 27),
+                Location = new Point(244, 27),
                 Size = new Size(46, 27),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = BgInput,
-                ForeColor = TextPrimary,
+                ForeColor = AccentBlue,
                 Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
                 Cursor = Cursors.Hand
             };
-            btnMic.FlatAppearance.BorderColor = BorderSubtle;
+            btnMic.FlatAppearance.BorderColor = AccentBlue;
             btnMic.Click += (s, e) => ToggleVoice();
 
             btnSend = new Button
             {
                 Text = "Go",
-                Location = new Point(330, 27),
-                Size = new Size(52, 27),
+                Location = new Point(296, 27),
+                Size = new Size(50, 27),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = AccentBlue,
                 ForeColor = Color.White,
@@ -524,10 +575,10 @@ namespace FreefallGui
             {
                 Text = "Stop (Esc ×2)",
                 Location = new Point(14, 62),
-                Size = new Size(368, 26),
+                Size = new Size(332, 26),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = Color.FromArgb(65, 28, 32),
-                ForeColor = Color.FromArgb(252, 165, 165),
+                ForeColor = Color.FromArgb(255, 130, 150),
                 Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
                 Cursor = Cursors.Hand,
                 Visible = false
@@ -535,17 +586,17 @@ namespace FreefallGui
             btnStop.FlatAppearance.BorderColor = AccentRed;
             btnStop.Click += (s, e) => StopEverything();
 
-            // Mode switcher row
-            btnModeDry = MakeModeButton("Dry-run", 14, 92, 86, () => SelectMode(AgentMode.DryRun));
-            btnModeGuide = MakeModeButton("Guide", 106, 92, 76, () => SelectMode(AgentMode.Guide));
-            btnModeBg = MakeModeButton("Background", 188, 92, 102, () => SelectMode(AgentMode.Background));
-            btnModeDrive = MakeModeButton("Drive", 296, 92, 86, () => SelectMode(AgentMode.Drive));
+            // Exact macOS ModeSegments order: Dry-run | Background | Drive | Guide
+            btnModeDry = MakeModeButton("Dry-run", 14, 92, 74, () => SelectMode(AgentMode.DryRun));
+            btnModeBg = MakeModeButton("Background", 92, 92, 98, () => SelectMode(AgentMode.Background));
+            btnModeDrive = MakeModeButton("Drive", 194, 92, 74, () => SelectMode(AgentMode.Drive));
+            btnModeGuide = MakeModeButton("Guide", 272, 92, 74, () => SelectMode(AgentMode.Guide));
 
             // Answer card
             answerCard = new Panel
             {
                 Location = new Point(14, 128),
-                Size = new Size(368, 94),
+                Size = new Size(332, 94),
                 BackColor = BgCard
             };
             lblAnswerTitle = new Label
@@ -556,26 +607,39 @@ namespace FreefallGui
                 Location = new Point(10, 7),
                 AutoSize = true
             };
+            var btnCopyAnswer = new Button
+            {
+                Text = "Copy",
+                Location = new Point(276, 4),
+                Size = new Size(46, 20),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = BgCard,
+                ForeColor = TextMuted,
+                Font = new Font("Segoe UI", 7.5f, FontStyle.Regular),
+                Cursor = Cursors.Hand
+            };
+            btnCopyAnswer.FlatAppearance.BorderSize = 0;
+            btnCopyAnswer.Click += (s, e) => { try { Clipboard.SetText(lblAnswerBody.Text); } catch { } };
             lblAnswerBody = new Label
             {
                 Text = "Type a request or click Mic to talk. Pick Drive mode for real mouse & keyboard control.",
                 Font = new Font("Segoe UI", 8.8f, FontStyle.Regular),
                 ForeColor = TextPrimary,
                 Location = new Point(10, 26),
-                Size = new Size(348, 60)
+                Size = new Size(312, 60)
             };
-            answerCard.Controls.AddRange(new Control[] { lblAnswerTitle, lblAnswerBody });
+            answerCard.Controls.AddRange(new Control[] { lblAnswerTitle, btnCopyAnswer, lblAnswerBody });
 
-            // Current step card
+            // Current step card ("Now")
             stepCard = new Panel
             {
                 Location = new Point(14, 230),
-                Size = new Size(368, 68),
+                Size = new Size(332, 68),
                 BackColor = BgCard
             };
             lblStepTitle = new Label
             {
-                Text = "Activity",
+                Text = "Now",
                 Font = new Font("Segoe UI", 8f, FontStyle.Bold),
                 ForeColor = TextMuted,
                 Location = new Point(10, 7),
@@ -584,10 +648,10 @@ namespace FreefallGui
             lblStepBody = new Label
             {
                 Text = "Waiting for brain...",
-                Font = new Font("Consolas", 8.25f, FontStyle.Regular),
+                Font = new Font("Consolas", 8.0f, FontStyle.Regular),
                 ForeColor = TextMuted,
                 Location = new Point(10, 26),
-                Size = new Size(348, 36)
+                Size = new Size(312, 36)
             };
             stepCard.Controls.AddRange(new Control[] { lblStepTitle, lblStepBody });
 
@@ -603,7 +667,7 @@ namespace FreefallGui
             lstRecent = new ListBox
             {
                 Location = new Point(14, 326),
-                Size = new Size(368, 92),
+                Size = new Size(332, 92),
                 BackColor = BgCard,
                 ForeColor = TextPrimary,
                 BorderStyle = BorderStyle.None,
@@ -623,7 +687,7 @@ namespace FreefallGui
             {
                 Text = "Settings / API Key",
                 Location = new Point(14, 428),
-                Size = new Size(160, 30),
+                Size = new Size(156, 30),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = BgInput,
                 ForeColor = TextPrimary,
@@ -635,7 +699,7 @@ namespace FreefallGui
             btnToggleLog = new Button
             {
                 Text = "Show Brain Log",
-                Location = new Point(242, 428),
+                Location = new Point(206, 428),
                 Size = new Size(140, 30),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = BgInput,
