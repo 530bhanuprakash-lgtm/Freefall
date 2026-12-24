@@ -57,9 +57,12 @@ namespace FreefallGui
         private Label providerBadge;
         private Button btnSettings;
         private RichTextBox logBox;
+        private Panel headerPanel;
+        private Panel footerPanel;
         private TextBox taskInput;
         private Button btnRun;
         private Button btnStop;
+        private bool consentedScreenShare;
 
         public MainForm()
         {
@@ -83,13 +86,14 @@ namespace FreefallGui
             Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
 
             // Header panel
-            var header = new Panel
+            headerPanel = new Panel
             {
                 Dock = DockStyle.Top,
                 Height = 64,
                 BackColor = BgPanel,
                 Padding = new Padding(16, 10, 16, 10)
             };
+            var header = headerPanel;
 
             var title = new Label
             {
@@ -164,19 +168,19 @@ namespace FreefallGui
             header.Controls.Add(btnSettings);
 
             // Footer input panel
-            var footer = new Panel
+            footerPanel = new Panel
             {
                 Dock = DockStyle.Bottom,
                 Height = 68,
                 BackColor = BgPanel,
                 Padding = new Padding(16, 14, 16, 14)
             };
+            var footer = footerPanel;
 
             taskInput = new TextBox
             {
-                Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom,
                 Location = new Point(16, 18),
-                Size = new Size(696, 30),
+                Size = new Size(500, 30),
                 BackColor = BgInput,
                 ForeColor = TextPrimary,
                 BorderStyle = BorderStyle.FixedSingle,
@@ -195,8 +199,7 @@ namespace FreefallGui
             {
                 Text = "Run",
                 Size = new Size(80, 32),
-                Anchor = AnchorStyles.Right | AnchorStyles.Bottom,
-                Location = new Point(724, 17),
+                Location = new Point(528, 17),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = Accent,
                 ForeColor = Color.White,
@@ -211,8 +214,7 @@ namespace FreefallGui
             {
                 Text = "Stop",
                 Size = new Size(76, 32),
-                Anchor = AnchorStyles.Right | AnchorStyles.Bottom,
-                Location = new Point(812, 17),
+                Location = new Point(616, 17),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = BgInput,
                 ForeColor = TextPrimary,
@@ -250,17 +252,31 @@ namespace FreefallGui
             Controls.Add(footer);
             Controls.Add(header);
 
-            Resize += (s, e) => LayoutHeader(header);
-            LayoutHeader(header);
+            Resize += (s, e) => { LayoutHeader(headerPanel); LayoutFooter(footerPanel); };
+            headerPanel.Resize += (s, e) => LayoutHeader(headerPanel);
+            footerPanel.Resize += (s, e) => LayoutFooter(footerPanel);
+            LayoutHeader(headerPanel);
+            LayoutFooter(footerPanel);
         }
 
         private void LayoutHeader(Panel header)
         {
+            if (header == null) return;
             int right = header.ClientSize.Width - 16;
-            btnSettings.Left = right - btnSettings.Width;
+            btnSettings.Left = Math.Max(260, right - btnSettings.Width);
             providerBadge.Left = btnSettings.Left - providerBadge.Width - 12;
             statusLabel.Left = btnSettings.Left - 126;
             statusDot.Left = statusLabel.Left - 18;
+        }
+
+        private void LayoutFooter(Panel footer)
+        {
+            if (footer == null) return;
+            int right = footer.ClientSize.Width - 16;
+            btnStop.Left = right - btnStop.Width;
+            btnRun.Left = btnStop.Left - btnRun.Width - 8;
+            taskInput.Left = 16;
+            taskInput.Width = Math.Max(120, btnRun.Left - 24);
         }
 
         private void OnFormShown(object sender, EventArgs e)
@@ -452,6 +468,25 @@ namespace FreefallGui
             if (string.IsNullOrEmpty(task) || clientProcess != null) return;
             if (!btnRun.Enabled) return;
 
+            if (!consentedScreenShare)
+            {
+                string prov = string.IsNullOrWhiteSpace(providerBadge.Text) ? "your configured AI provider" : providerBadge.Text;
+                var answer = MessageBox.Show(
+                    this,
+                    "Freefall will capture a screenshot of your screen and send it (along with your task text) to:\n\n" +
+                    prov + "\n\nDo you allow Freefall to share your screen for tasks in this session?",
+                    "Allow screen sharing?",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question
+                );
+                if (answer != DialogResult.Yes)
+                {
+                    AppendLine("Task cancelled (screen sharing not allowed).", AccentAmber);
+                    return;
+                }
+                consentedScreenShare = true;
+            }
+
             taskInput.Clear();
             AppendLine("> " + task, Accent);
             SetStatus("Running task...", AccentAmber, false);
@@ -464,7 +499,7 @@ namespace FreefallGui
                     var psi = new ProcessStartInfo
                     {
                         FileName = clientExe,
-                        Arguments = "--brain ws://127.0.0.1:" + port + "/v1/session --text \"" + safeTask + "\"",
+                        Arguments = "--yes --brain ws://127.0.0.1:" + port + "/v1/session --text \"" + safeTask + "\"",
                         WorkingDirectory = baseDir,
                         UseShellExecute = false,
                         CreateNoWindow = true,
