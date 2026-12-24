@@ -243,10 +243,12 @@ jobs:
 
           # Compile native Windows GUI launcher (no PowerShell needed for end users)
           $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          $guiSrc = (Resolve-Path "windows-gui\FreefallApp.cs").Path
+          $guiOut = Join-Path (Resolve-Path "clients\windows\packaging\out\stage").Path "FreefallApp.exe"
           & $csc /nologo /target:winexe /optimize+ `
-            /out:"clients/windows/packaging/out/stage/FreefallApp.exe" `
+            "/out:$guiOut" `
             /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll `
-            "windows-gui/FreefallApp.cs"
+            "$guiSrc"
           if ($LASTEXITCODE -ne 0) { throw "FreefallApp.exe compilation failed" }
 
           # Package portable ZIP (now includes FreefallApp.exe)
