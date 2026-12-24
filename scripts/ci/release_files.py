@@ -19,6 +19,7 @@ INSTALLERS = (
     "Freefall-linux-x86_64.AppImage",
     "Freefall-windows-x64.msi",
     "Freefall-windows-x64.zip",
+    "Freefall-Setup-x64.exe",
 )
 ALLOWED = frozenset(INSTALLERS + ("freefall.rb", "freefall-sbom.spdx.json", "SHA256SUMS"))
 

@@ -6,6 +6,7 @@
 #   Freefall-windows-x64.msi        clients/windows/packaging/build-msi.ps1 (bundles the
 #                                   pinned python.org embeddable Python, signed by the PSF)
 #   Freefall-windows-x64.zip        portable Windows exe folder zipped from the MSI stage
+#   Freefall-Setup-x64.exe          Inno Setup Windows GUI installer with Desktop/Start Menu shortcuts
 # The DMG is ad-hoc signed and not notarized until five secrets exist in the
 # `release` environment: MACOS_CERT_P12 (base64 of the Developer ID
 # Application .p12), MACOS_CERT_PASSWORD, NOTARY_KEY (the App Store Connect
@@ -239,13 +240,40 @@ jobs:
           clients/windows/packaging/check-msi.ps1 -Msi "clients/windows/packaging/out/Freefall-$version-x64.msi" -Version $version
           New-Item -ItemType Directory -Force -Path out | Out-Null
           Copy-Item "clients/windows/packaging/out/Freefall-$version-x64.msi" out/Freefall-windows-x64.msi
+
+          # Compile native Windows GUI launcher (no PowerShell needed for end users)
+          $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          & $csc /nologo /target:winexe /optimize+ `
+            /out:"clients/windows/packaging/out/stage/FreefallApp.exe" `
+            /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll `
+            "windows-gui/FreefallApp.cs"
+          if ($LASTEXITCODE -ne 0) { throw "FreefallApp.exe compilation failed" }
+
+          # Package portable ZIP (now includes FreefallApp.exe)
           Compress-Archive -Path "clients/windows/packaging/out/stage/*" -DestinationPath out/Freefall-windows-x64.zip -Force
+
+          # Package normal Windows installer (Freefall-Setup-x64.exe) via Inno Setup
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $candidate = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            if (Test-Path $candidate) { $iscc = $candidate }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) { throw "Inno Setup compiler (ISCC.exe) not found" }
+          $stageFull = (Resolve-Path "clients/windows/packaging/out/stage").Path
+          $outFull = (Resolve-Path "out").Path
+          & $iscc "/DMyAppVersion=$version" "/DStageDir=$stageFull" "/DOutDir=$outFull" "windows-gui/Freefall.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup build failed" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: release-msi
           path: |
             out/Freefall-windows-x64.msi
             out/Freefall-windows-x64.zip
+            out/Freefall-Setup-x64.exe
           if-no-files-found: error
           retention-days: 7
 
