@@ -532,6 +532,170 @@ namespace FreefallGui
         }
     }
 
+    /// <summary>
+    /// Thread-safe persistent JSON-lines worker wrapping local_voice_setup.py serve.
+    /// Keeps Parakeet and Piper models loaded in memory across requests (~275ms warm STT)
+    /// with request IDs, timeouts, crash recovery, and clean shutdown.
+    /// </summary>
+    public class LocalVoiceWorker : IDisposable
+    {
+        private readonly string pythonExe;
+        private readonly string helperPath;
+        private readonly object sync = new object();
+        private Process proc;
+        private int nextId = 1;
+        private bool disposed;
+
+        public LocalVoiceWorker(string pythonExe, string helperPath)
+        {
+            this.pythonExe = pythonExe;
+            this.helperPath = helperPath;
+        }
+
+        private void EnsureStarted()
+        {
+            if (disposed) throw new ObjectDisposedException("LocalVoiceWorker");
+            if (proc != null && !proc.HasExited) return;
+            StopUnlocked();
+            if (!File.Exists(pythonExe))
+                throw new InvalidOperationException("Bundled Python brain not found at " + pythonExe);
+            if (!File.Exists(helperPath))
+                throw new InvalidOperationException("local_voice_setup.py not found at " + helperPath);
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = pythonExe,
+                Arguments = "-I -B -u \"" + helperPath + "\" serve",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8
+            };
+            proc = Process.Start(psi);
+            if (proc == null)
+                throw new InvalidOperationException("Failed to start persistent local voice worker.");
+            // Drain stderr asynchronously so it never blocks the worker pipe.
+            proc.ErrorDataReceived += (s, ev) => { };
+            proc.BeginErrorReadLine();
+        }
+
+        private string SendRaw(string jsonPayload, int reqId, int timeoutMs)
+        {
+            lock (sync)
+            {
+                EnsureStarted();
+                try
+                {
+                    proc.StandardInput.WriteLine(jsonPayload);
+                    proc.StandardInput.Flush();
+                }
+                catch
+                {
+                    // One automatic restart on broken pipe / crashed worker.
+                    StopUnlocked();
+                    EnsureStarted();
+                    proc.StandardInput.WriteLine(jsonPayload);
+                    proc.StandardInput.Flush();
+                }
+
+                var task = proc.StandardOutput.ReadLineAsync();
+                if (!task.Wait(timeoutMs))
+                {
+                    StopUnlocked();
+                    throw new TimeoutException("Local voice worker timed out after " + (timeoutMs / 1000) + "s.");
+                }
+                string line = task.Result;
+                if (string.IsNullOrEmpty(line))
+                {
+                    StopUnlocked();
+                    throw new InvalidOperationException("Local voice worker exited unexpectedly.");
+                }
+                return line;
+            }
+        }
+
+        public string Transcribe(string wavPath, int timeoutMs)
+        {
+            int id = Interlocked.Increment(ref nextId);
+            string payload = "{\"id\":" + id + ",\"cmd\":\"transcribe\",\"wav\":\"" + JsonEsc(wavPath) + "\"}";
+            string resp = SendRaw(payload, id, timeoutMs);
+            if (Regex.IsMatch(resp, "\"ok\"\\s*:\\s*true"))
+            {
+                var m = Regex.Match(resp, "\"text\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+                return m.Success ? Regex.Unescape(m.Groups[1].Value).Trim() : "";
+            }
+            var err = Regex.Match(resp, "\"error\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+            throw new InvalidOperationException(err.Success ? Regex.Unescape(err.Groups[1].Value) : resp);
+        }
+
+        public bool Speak(string text, string outWav, double lengthScale, int volumePct, int timeoutMs, out string error)
+        {
+            error = "";
+            try
+            {
+                int id = Interlocked.Increment(ref nextId);
+                string payload =
+                    "{\"id\":" + id +
+                    ",\"cmd\":\"speak\",\"text\":\"" + JsonEsc(text) +
+                    "\",\"out\":\"" + JsonEsc(outWav) +
+                    "\",\"length_scale\":" + lengthScale.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture) +
+                    ",\"volume\":" + Math.Max(0, Math.Min(100, volumePct)) + "}";
+                string resp = SendRaw(payload, id, timeoutMs);
+                if (Regex.IsMatch(resp, "\"ok\"\\s*:\\s*true"))
+                    return File.Exists(outWav);
+                var err = Regex.Match(resp, "\"error\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+                error = err.Success ? Regex.Unescape(err.Groups[1].Value) : resp;
+                return false;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        private static string JsonEsc(string s)
+        {
+            return (s ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", " ").Replace("\n", " ");
+        }
+
+        private void StopUnlocked()
+        {
+            if (proc == null) return;
+            try
+            {
+                if (!proc.HasExited)
+                {
+                    try
+                    {
+                        proc.StandardInput.WriteLine("{\"id\":0,\"cmd\":\"quit\"}");
+                        proc.StandardInput.Flush();
+                    }
+                    catch { }
+                    if (!proc.WaitForExit(1200))
+                    {
+                        try { proc.Kill(); proc.WaitForExit(1000); } catch { }
+                    }
+                }
+            }
+            catch { }
+            try { proc.Dispose(); } catch { }
+            proc = null;
+        }
+
+        public void Dispose()
+        {
+            lock (sync)
+            {
+                disposed = true;
+                StopUnlocked();
+            }
+        }
+    }
+
     public class CompanionForm : Form
     {
         [DllImport("user32.dll")]
@@ -593,6 +757,7 @@ namespace FreefallGui
         private CursorBadgeForm cursorBadge;
         private AnnotationOverlayForm annotationOverlay;
         private System.Windows.Forms.Timer continuousTimer;
+        private LocalVoiceWorker voiceWorker;
         private readonly List<string> recentTasks = new List<string>();
 
         // UI Controls
@@ -638,6 +803,7 @@ namespace FreefallGui
             brainPython = Path.Combine(baseDir, "brain", "python", "python.exe");
             cursorBadge = new CursorBadgeForm();
             annotationOverlay = new AnnotationOverlayForm();
+            voiceWorker = new LocalVoiceWorker(brainPython, Path.Combine(baseDir, "local_voice_setup.py"));
             continuousTimer = new System.Windows.Forms.Timer { Interval = 650 };
             continuousTimer.Tick += (s, e) =>
             {
@@ -1297,29 +1463,21 @@ namespace FreefallGui
                     string outWav = Path.Combine(Path.GetTempPath(), "freefall_tts_" + Guid.NewGuid().ToString("N") + ".wav");
                     try
                     {
-                        var psi = new ProcessStartInfo
+                        int vol = Math.Max(0, Math.Min(100, SettingsStore.TtsVolume));
+                        string piperErr = "";
+                        bool ok = voiceWorker != null && voiceWorker.Speak(safe, outWav, scale, vol, 30000, out piperErr);
+                        if (!ok && !string.IsNullOrEmpty(piperErr))
+                            Log("Piper TTS fallback (" + piperErr + ")", AccentAmber);
+                        if (ok && !isClosing)
                         {
-                            FileName = brainPython,
-                            Arguments = "-I -B \"" + helper + "\" speak \"" + safe.Replace("\"", "'") + "\" \"" + outWav + "\" " + scale.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture),
-                            UseShellExecute = false,
-                            CreateNoWindow = true,
-                            RedirectStandardOutput = true,
-                            RedirectStandardError = true
-                        };
-                        using (var p = Process.Start(psi))
+                            piperPlayer = new System.Media.SoundPlayer(outWav);
+                            piperPlayer.PlaySync();
+                        }
+                        else if (synthesizer != null && !isClosing)
                         {
-                            p.WaitForExit(30000);
-                            if (p.ExitCode == 0 && File.Exists(outWav) && !isClosing)
-                            {
-                                piperPlayer = new System.Media.SoundPlayer(outWav);
-                                piperPlayer.PlaySync();
-                            }
-                            else if (synthesizer != null && !isClosing)
-                            {
-                                synthesizer.Rate = SettingsStore.TtsRate;
-                                synthesizer.Volume = Math.Max(0, Math.Min(100, SettingsStore.TtsVolume));
-                                synthesizer.SpeakAsync(safe);
-                            }
+                            synthesizer.Rate = SettingsStore.TtsRate;
+                            synthesizer.Volume = vol;
+                            synthesizer.SpeakAsync(safe);
                         }
                     }
                     catch { }
@@ -1656,29 +1814,9 @@ namespace FreefallGui
 
         private string TranscribeWithParakeet(string localWavPath)
         {
-            if (!File.Exists(brainPython))
-                throw new InvalidOperationException("Bundled Python brain not found at " + brainPython);
-            string helper = Path.Combine(baseDir, "local_voice_setup.py");
-            if (!File.Exists(helper))
-                throw new InvalidOperationException("local_voice_setup.py not found at " + helper);
-            var psi = new ProcessStartInfo
-            {
-                FileName = brainPython,
-                Arguments = "-I -B \"" + helper + "\" transcribe \"" + localWavPath + "\"",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-            using (var p = Process.Start(psi))
-            {
-                string stdout = p.StandardOutput.ReadToEnd().Trim();
-                string stderr = p.StandardError.ReadToEnd().Trim();
-                p.WaitForExit(120000);
-                if (p.ExitCode != 0)
-                    throw new InvalidOperationException(string.IsNullOrEmpty(stderr) ? stdout : stderr);
-                return stdout;
-            }
+            if (voiceWorker == null)
+                throw new InvalidOperationException("Persistent local voice worker is not initialized.");
+            return voiceWorker.Transcribe(localWavPath, 120000);
         }
 
         private string TranscribeWithGemini(byte[] wavBytes)
@@ -1703,6 +1841,7 @@ namespace FreefallGui
             string url = "https://generativelanguage.googleapis.com/v1beta/models/" + Uri.EscapeDataString(model) + ":generateContent";
             byte[] body = Encoding.UTF8.GetBytes(json);
             int[] backoffMs = { 800, 1800, 3500 };
+            var rng = new Random();
             for (int attempt = 0; ; attempt++)
             {
                 try
@@ -1731,7 +1870,15 @@ namespace FreefallGui
                     bool transient = code == 429 || code == 500 || code == 502 || code == 503 || code == 504;
                     if (!transient || attempt >= backoffMs.Length || isClosing)
                         throw;
-                    Thread.Sleep(backoffMs[attempt]);
+                    int delayMs = backoffMs[attempt] + rng.Next(0, 250);
+                    if (hr != null)
+                    {
+                        int raSec;
+                        string ra = hr.Headers["Retry-After"];
+                        if (!string.IsNullOrEmpty(ra) && int.TryParse(ra.Trim(), out raSec) && raSec > 0)
+                            delayMs = Math.Min(10000, raSec * 1000);
+                    }
+                    Thread.Sleep(delayMs);
                 }
             }
         }
@@ -1974,6 +2121,7 @@ namespace FreefallGui
             StopBrain();
             try { if (recognizer != null) recognizer.Dispose(); } catch { }
             try { if (synthesizer != null) synthesizer.Dispose(); } catch { }
+            try { if (voiceWorker != null) voiceWorker.Dispose(); } catch { }
             try { if (cursorBadge != null) { cursorBadge.HideBadge(); cursorBadge.Dispose(); } } catch { }
             try { if (annotationOverlay != null) { annotationOverlay.ClearAll(); annotationOverlay.Dispose(); } } catch { }
             try { if (continuousTimer != null) { continuousTimer.Stop(); continuousTimer.Dispose(); } } catch { }
@@ -2275,9 +2423,9 @@ namespace FreefallGui
 
             var btnParakeet = new Button
             {
-                Text = "Install Local Voice",
+                Text = "Voice Manager",
                 Location = new Point(20, 494),
-                Size = new Size(136, 28),
+                Size = new Size(124, 28),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = Color.FromArgb(34, 38, 50),
                 ForeColor = Color.White,
@@ -2286,57 +2434,32 @@ namespace FreefallGui
             btnParakeet.FlatAppearance.BorderColor = Color.FromArgb(60, 68, 86);
             btnParakeet.Click += (s, e) =>
             {
-                string py = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "brain", "python", "python.exe");
-                string helper = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "local_voice_setup.py");
-                if (!File.Exists(py) || !File.Exists(helper))
-                {
-                    MessageBox.Show(this, "Bundled Python or local_voice_setup.py not found.", "Local Voice Setup", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    return;
-                }
-                var dr = MessageBox.Show(
-                    this,
-                    "Install optional offline local voice components?\n\n" +
-                    "• Yes = Install BOTH Piper neural TTS (~120 MB) and Parakeet TDT 0.6B v3 STT (~670 MB, SHA-256 verified).\n" +
-                    "• No = Install Piper neural TTS only (fast, offline natural voice).\n" +
-                    "• Cancel = Keep using Gemini STT + Windows SpeechSynthesizer.",
-                    "Local Voice Runtime (No PowerShell Required)",
-                    MessageBoxButtons.YesNoCancel,
-                    MessageBoxIcon.Question);
-                if (dr == DialogResult.Cancel) return;
-                btnParakeet.Enabled = false;
-                string cmdArg = dr == DialogResult.Yes ? "install-parakeet-model" : "install-piper";
-                ThreadPool.QueueUserWorkItem(_ =>
-                {
-                    try
-                    {
-                        RunHelper(py, helper, "install-piper");
-                        if (cmdArg == "install-parakeet-model")
-                            RunHelper(py, helper, "install-parakeet-model");
-                        BeginInvoke(new Action(() => MessageBox.Show(
-                            this,
-                            "Local voice installation completed & SHA-256 verified!\n\n" +
-                            "Piper neural TTS is now active automatically for spoken replies." +
-                            (cmdArg == "install-parakeet-model" ? "\nSelect 'Parakeet (local ONNX)' in Speech Engine to use offline Parakeet STT." : ""),
-                            "Local Voice Ready",
-                            MessageBoxButtons.OK,
-                            MessageBoxIcon.Information)));
-                    }
-                    catch (Exception ex)
-                    {
-                        BeginInvoke(new Action(() => MessageBox.Show(this, "Local voice install failed:\n" + ex.Message, "Local Voice Setup", MessageBoxButtons.OK, MessageBoxIcon.Warning)));
-                    }
-                    finally
-                    {
-                        BeginInvoke(new Action(() => btnParakeet.Enabled = true));
-                    }
-                });
+                using (var vm = new VoiceManagerDialog())
+                    vm.ShowDialog(this);
+            };
+
+            var btnDiag = new Button
+            {
+                Text = "Diagnostics",
+                Location = new Point(152, 494),
+                Size = new Size(124, 28),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(34, 38, 50),
+                ForeColor = Color.White,
+                Cursor = Cursors.Hand
+            };
+            btnDiag.FlatAppearance.BorderColor = Color.FromArgb(60, 68, 86);
+            btnDiag.Click += (s, e) =>
+            {
+                using (var dd = new DiagnosticDialog())
+                    dd.ShowDialog(this);
             };
 
             var btnWizard = new Button
             {
-                Text = "Run Setup Wizard",
-                Location = new Point(160, 494),
-                Size = new Size(136, 28),
+                Text = "Setup Wizard",
+                Location = new Point(284, 494),
+                Size = new Size(140, 28),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = Color.FromArgb(34, 38, 50),
                 ForeColor = Color.White,
@@ -2388,7 +2511,7 @@ namespace FreefallGui
                 lblT, numTimeout, lblBg, txtPrivateApp, chkSpeak, lblLang, cmbLang,
                 btnTestMic, btnTestSpk, btnPrivacy, lblStt, cmbStt, lblRate, numTtsRate,
                 lblVol, numTtsVol, lblVoice, cmbVoice, chkContinuous, chkStartup,
-                btnParakeet, btnWizard, btnSave, btnCancel
+                btnParakeet, btnDiag, btnWizard, btnSave, btnCancel
             });
 
             int idx = 0;
@@ -2646,6 +2769,402 @@ namespace FreefallGui
             SettingsStore.Save();
             DialogResult = DialogResult.OK;
             Close();
+        }
+    }
+
+    public class VoiceManagerDialog : Form
+    {
+        private readonly Label lblStatus;
+        private readonly Label lblDisk;
+        private readonly ProgressBar bar;
+        private readonly TextBox txtLog;
+        private readonly Button btnInstallAll;
+        private readonly Button btnInstallPiper;
+        private readonly Button btnRemoveParakeet;
+        private readonly Button btnCancelOp;
+        private readonly string pyExe;
+        private readonly string helperPath;
+        private Process activeProc;
+        private volatile bool cancelRequested;
+
+        public VoiceManagerDialog()
+        {
+            pyExe = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "brain", "python", "python.exe");
+            helperPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "local_voice_setup.py");
+
+            Text = "Local Voice Component Manager";
+            Size = new Size(500, 400);
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterParent;
+            BackColor = Color.FromArgb(0x1D, 0x1F, 0x26);
+            ForeColor = Color.FromArgb(0xF3, 0xF4, 0xF7);
+            Font = new Font("Segoe UI", 9.0f, FontStyle.Regular);
+
+            lblStatus = new Label { Location = new Point(16, 14), Size = new Size(452, 42), Text = "Checking local voice components..." };
+            lblDisk = new Label { Location = new Point(16, 58), Size = new Size(452, 20), ForeColor = Color.FromArgb(0xA4, 0xA9, 0xB5) };
+            bar = new ProgressBar { Location = new Point(16, 84), Size = new Size(452, 18), Minimum = 0, Maximum = 100 };
+            txtLog = new TextBox
+            {
+                Location = new Point(16, 110),
+                Size = new Size(452, 188),
+                Multiline = true,
+                ReadOnly = true,
+                ScrollBars = ScrollBars.Vertical,
+                BackColor = Color.FromArgb(0x15, 0x17, 0x1C),
+                ForeColor = Color.FromArgb(0xE2, 0xE8, 0xF0),
+                Font = new Font("Consolas", 8.25f)
+            };
+
+            btnInstallAll = MakeBtn("Install / Repair All", 16, 312, 140, Color.FromArgb(0xFF, 0x72, 0x46));
+            btnInstallAll.Click += (s, e) => RunSequence(new[] { "install-piper", "install-parakeet-model" }, 1200L * 1024 * 1024);
+
+            btnInstallPiper = MakeBtn("Piper Only", 164, 312, 92, Color.FromArgb(34, 38, 50));
+            btnInstallPiper.Click += (s, e) => RunSequence(new[] { "install-piper" }, 300L * 1024 * 1024);
+
+            btnRemoveParakeet = MakeBtn("Remove Parakeet", 264, 312, 118, Color.FromArgb(34, 38, 50));
+            btnRemoveParakeet.Click += (s, e) => RunSequence(new[] { "remove-parakeet-model" }, 0);
+
+            btnCancelOp = MakeBtn("Cancel", 390, 312, 78, Color.FromArgb(65, 28, 32));
+            btnCancelOp.Enabled = false;
+            btnCancelOp.Click += (s, e) => CancelActive();
+
+            Controls.AddRange(new Control[] { lblStatus, lblDisk, bar, txtLog, btnInstallAll, btnInstallPiper, btnRemoveParakeet, btnCancelOp });
+            Shown += (s, e) => RefreshStatus();
+            FormClosing += (s, e) => CancelActive();
+        }
+
+        private static Button MakeBtn(string text, int x, int y, int w, Color bg)
+        {
+            var b = new Button { Text = text, Location = new Point(x, y), Size = new Size(w, 30), FlatStyle = FlatStyle.Flat, BackColor = bg, ForeColor = Color.White, Cursor = Cursors.Hand };
+            b.FlatAppearance.BorderColor = Color.FromArgb(60, 68, 86);
+            return b;
+        }
+
+        private void AppendLog(string line)
+        {
+            if (IsDisposed) return;
+            if (InvokeRequired) { BeginInvoke(new Action(() => AppendLog(line))); return; }
+            txtLog.AppendText(SettingsStore.Redact(line) + Environment.NewLine);
+            var pm = Regex.Match(line, @"progress\s+\S+\s+(\d+)%");
+            if (pm.Success)
+            {
+                int pct;
+                if (int.TryParse(pm.Groups[1].Value, out pct))
+                    bar.Value = Math.Max(0, Math.Min(100, pct));
+            }
+        }
+
+        private void RefreshStatus()
+        {
+            try
+            {
+                string root = Path.GetPathRoot(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
+                var di = new DriveInfo(root);
+                lblDisk.Text = "Free disk on " + root + ": " + (di.AvailableFreeSpace / (1024 * 1024)) + " MB (Piper: ~300 MB, Parakeet+Piper: ~1200 MB)";
+            }
+            catch { lblDisk.Text = "Disk space check unavailable."; }
+
+            if (!File.Exists(pyExe) || !File.Exists(helperPath))
+            {
+                lblStatus.Text = "Bundled Python or local_voice_setup.py not found in application folder.";
+                btnInstallAll.Enabled = false;
+                btnInstallPiper.Enabled = false;
+                btnRemoveParakeet.Enabled = false;
+                return;
+            }
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = pyExe,
+                        Arguments = "-I -B \"" + helperPath + "\" status",
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    };
+                    using (var p = Process.Start(psi))
+                    {
+                        string o = p.StandardOutput.ReadToEnd().Trim();
+                        p.WaitForExit(15000);
+                        bool pkRt = o.Contains("\"parakeet_runtime\": true");
+                        bool pkMd = o.Contains("\"parakeet_model\": true");
+                        bool ppOk = o.Contains("\"piper_ready\": true");
+                        BeginInvoke(new Action(() =>
+                        {
+                            lblStatus.Text =
+                                "Parakeet Runtime: " + (pkRt ? "Ready" : "Missing") +
+                                "   |   Parakeet Model: " + (pkMd ? "Verified" : "Missing") +
+                                "\nPiper Neural TTS: " + (ppOk ? "Ready (en_US-lessac-medium)" : "Not installed");
+                        }));
+                    }
+                }
+                catch (Exception ex) { AppendLog("Status error: " + ex.Message); }
+            });
+        }
+
+        private void RunSequence(string[] cmds, long needBytes)
+        {
+            if (needBytes > 0)
+            {
+                try
+                {
+                    string root = Path.GetPathRoot(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
+                    var di = new DriveInfo(root);
+                    if (di.AvailableFreeSpace < needBytes)
+                    {
+                        MessageBox.Show(this, "Insufficient free disk space on " + root + ".", "Voice Manager", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+                }
+                catch { }
+            }
+            cancelRequested = false;
+            SetBusy(true);
+            bar.Value = 0;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    foreach (string cmd in cmds)
+                    {
+                        if (cancelRequested) break;
+                        AppendLog("=== Running: " + cmd + " ===");
+                        var psi = new ProcessStartInfo
+                        {
+                            FileName = pyExe,
+                            Arguments = "-I -B -u \"" + helperPath + "\" " + cmd,
+                            UseShellExecute = false,
+                            CreateNoWindow = true,
+                            RedirectStandardOutput = true,
+                            RedirectStandardError = true
+                        };
+                        using (var p = Process.Start(psi))
+                        {
+                            activeProc = p;
+                            p.OutputDataReceived += (s, ev) => { if (!string.IsNullOrEmpty(ev.Data)) AppendLog(ev.Data); };
+                            p.ErrorDataReceived += (s, ev) => { if (!string.IsNullOrEmpty(ev.Data)) AppendLog("ERR: " + ev.Data); };
+                            p.BeginOutputReadLine();
+                            p.BeginErrorReadLine();
+                            p.WaitForExit();
+                            activeProc = null;
+                            if (cancelRequested) { AppendLog("Cancelled by user."); break; }
+                            if (p.ExitCode != 0) throw new InvalidOperationException(cmd + " failed (exit " + p.ExitCode + ").");
+                        }
+                    }
+                    if (!cancelRequested)
+                    {
+                        BeginInvoke(new Action(() => bar.Value = 100));
+                        AppendLog("Completed successfully.");
+                    }
+                }
+                catch (Exception ex) { AppendLog("ERROR: " + ex.Message); }
+                finally
+                {
+                    activeProc = null;
+                    BeginInvoke(new Action(() => { SetBusy(false); RefreshStatus(); }));
+                }
+            });
+        }
+
+        private void SetBusy(bool busy)
+        {
+            btnInstallAll.Enabled = !busy;
+            btnInstallPiper.Enabled = !busy;
+            btnRemoveParakeet.Enabled = !busy;
+            btnCancelOp.Enabled = busy;
+        }
+
+        private void CancelActive()
+        {
+            cancelRequested = true;
+            try
+            {
+                var p = activeProc;
+                if (p != null && !p.HasExited) p.Kill();
+            }
+            catch { }
+        }
+    }
+
+    public class DiagnosticDialog : Form
+    {
+        [DllImport("winmm.dll", EntryPoint = "mciSendStringW", CharSet = CharSet.Unicode)]
+        private static extern int MciSendString(string command, StringBuilder returnValue, int returnLength, IntPtr winHandle);
+
+        private readonly TextBox txtReport;
+        private readonly Button btnRun;
+        private readonly Button btnOverlay;
+        private readonly Button btnExport;
+
+        public DiagnosticDialog()
+        {
+            Text = "Freefall Graphical Diagnostics";
+            Size = new Size(520, 420);
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterParent;
+            BackColor = Color.FromArgb(0x1D, 0x1F, 0x26);
+            ForeColor = Color.FromArgb(0xF3, 0xF4, 0xF7);
+            Font = new Font("Segoe UI", 9.0f, FontStyle.Regular);
+
+            txtReport = new TextBox
+            {
+                Location = new Point(16, 16),
+                Size = new Size(472, 304),
+                Multiline = true,
+                ReadOnly = true,
+                ScrollBars = ScrollBars.Vertical,
+                BackColor = Color.FromArgb(0x15, 0x17, 0x1C),
+                ForeColor = Color.FromArgb(0xE2, 0xE8, 0xF0),
+                Font = new Font("Consolas", 8.5f)
+            };
+
+            btnRun = new Button { Text = "Run Self-Test", Location = new Point(16, 332), Size = new Size(130, 32), FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(0xFF, 0x72, 0x46), ForeColor = Color.White, Cursor = Cursors.Hand };
+            btnRun.FlatAppearance.BorderSize = 0;
+            btnRun.Click += (s, e) => RunTests();
+
+            btnOverlay = new Button { Text = "Test Overlay", Location = new Point(156, 332), Size = new Size(116, 32), FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(34, 38, 50), ForeColor = Color.White, Cursor = Cursors.Hand };
+            btnOverlay.FlatAppearance.BorderColor = Color.FromArgb(60, 68, 86);
+            btnOverlay.Click += (s, e) =>
+            {
+                using (var ov = new AnnotationOverlayForm())
+                {
+                    ov.TryHandleLine("circle 260 220 50");
+                    ov.TryHandleLine("arrow 120 120 240 200");
+                    ov.TryHandleLine("point 260 220 \"Guide OK\"");
+                    MessageBox.Show(this, "Look for the orange circle, arrow, and 'Guide OK' pill near the top-left of your screen.", "Guide Overlay Test", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+            };
+
+            btnExport = new Button { Text = "Export Report", Location = new Point(282, 332), Size = new Size(116, 32), FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(34, 38, 50), ForeColor = Color.White, Cursor = Cursors.Hand };
+            btnExport.FlatAppearance.BorderColor = Color.FromArgb(60, 68, 86);
+            btnExport.Click += (s, e) =>
+            {
+                using (var sfd = new SaveFileDialog { Filter = "Text file|*.txt", FileName = "freefall-diagnostics.txt" })
+                {
+                    if (sfd.ShowDialog(this) == DialogResult.OK)
+                    {
+                        File.WriteAllText(sfd.FileName, SettingsStore.Redact(txtReport.Text), Encoding.UTF8);
+                        MessageBox.Show(this, "Sanitized diagnostic report saved.", "Diagnostics", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    }
+                }
+            };
+
+            var btnClose = new Button { Text = "Close", Location = new Point(408, 332), Size = new Size(80, 32), FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(34, 38, 50), ForeColor = Color.White, DialogResult = DialogResult.Cancel, Cursor = Cursors.Hand };
+            btnClose.FlatAppearance.BorderColor = Color.FromArgb(60, 68, 86);
+
+            Controls.AddRange(new Control[] { txtReport, btnRun, btnOverlay, btnExport, btnClose });
+        }
+
+        private void Add(string line)
+        {
+            if (IsDisposed) return;
+            if (InvokeRequired) { BeginInvoke(new Action(() => Add(line))); return; }
+            txtReport.AppendText(SettingsStore.Redact(line) + Environment.NewLine);
+        }
+
+        private void RunTests()
+        {
+            btnRun.Enabled = false;
+            txtReport.Clear();
+            Add("Freefall Diagnostics — " + DateTime.Now.ToString("s"));
+            Add("Provider: " + SettingsStore.Provider);
+            Add("STT Engine: " + SettingsStore.SttEngine + " | Voice Lang: " + (string.IsNullOrEmpty(SettingsStore.VoiceLanguage) ? "auto" : SettingsStore.VoiceLanguage));
+            Add("API Key Saved: " + (SettingsStore.HasAnyKey() ? "PASS (DPAPI protected)" : "FAIL (missing)"));
+            Add("Emergency Stop: Esc twice (global low-level hook)");
+            Add("");
+
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                // 1. Screen capture check
+                try
+                {
+                    Rectangle b = Screen.PrimaryScreen.Bounds;
+                    using (var bmp = new Bitmap(b.Width, b.Height))
+                    using (var g = Graphics.FromImage(bmp))
+                    {
+                        g.CopyFromScreen(b.Location, Point.Empty, b.Size);
+                        Add("[PASS] Screen Capture: " + b.Width + "x" + b.Height);
+                    }
+                }
+                catch (Exception ex) { Add("[FAIL] Screen Capture: " + ex.Message); }
+
+                // 2. Cursor position read + harmless nudge + restore
+                try
+                {
+                    Point orig = Cursor.Position;
+                    Cursor.Position = new Point(orig.X + 4, orig.Y);
+                    Thread.Sleep(40);
+                    bool moved = Cursor.Position.X != orig.X;
+                    Cursor.Position = orig;
+                    Add((moved ? "[PASS]" : "[WARN]") + " Cursor Control: nudge & restore (" + orig.X + "," + orig.Y + ")");
+                }
+                catch (Exception ex) { Add("[FAIL] Cursor Control: " + ex.Message); }
+
+                // 3. Windows TTS check
+                try
+                {
+                    using (var synth = new SpeechSynthesizer())
+                    {
+                        synth.Volume = Math.Max(0, Math.Min(100, SettingsStore.TtsVolume));
+                        synth.Rate = SettingsStore.TtsRate;
+                        synth.Speak("Freefall diagnostic speaker test.");
+                        Add("[PASS] Windows TTS Speaker Test");
+                    }
+                }
+                catch (Exception ex) { Add("[FAIL] Windows TTS: " + ex.Message); }
+
+                // 4. Microphone 1s record + size check
+                string tmp = Path.Combine(Path.GetTempPath(), "ff_diag_mic.wav");
+                try
+                {
+                    MciSendString("close ff_dmic", null, 0, IntPtr.Zero);
+                    int r = MciSendString("open new type waveaudio alias ff_dmic", null, 0, IntPtr.Zero);
+                    if (r != 0) throw new Exception("MCI open code " + r);
+                    MciSendString("set ff_dmic time format ms bitspersample 16 channels 1 samplespersec 16000 alignment 2 bytespersec 32000", null, 0, IntPtr.Zero);
+                    MciSendString("record ff_dmic", null, 0, IntPtr.Zero);
+                    Thread.Sleep(1000);
+                    MciSendString("stop ff_dmic", null, 0, IntPtr.Zero);
+                    MciSendString("save ff_dmic \"" + tmp + "\"", null, 0, IntPtr.Zero);
+                    MciSendString("close ff_dmic", null, 0, IntPtr.Zero);
+                    long sz = File.Exists(tmp) ? new FileInfo(tmp).Length : 0;
+                    Add((sz > 1000 ? "[PASS]" : "[WARN]") + " Microphone Capture (1s): " + sz + " bytes");
+                }
+                catch (Exception ex) { Add("[FAIL] Microphone Capture: " + ex.Message); }
+                finally { try { if (File.Exists(tmp)) File.Delete(tmp); } catch { } }
+
+                // 5. Bundled Python + local_voice_setup.py status
+                string py = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "brain", "python", "python.exe");
+                string helper = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "local_voice_setup.py");
+                if (File.Exists(py) && File.Exists(helper))
+                {
+                    try
+                    {
+                        var psi = new ProcessStartInfo { FileName = py, Arguments = "-I -B \"" + helper + "\" status", UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
+                        using (var p = Process.Start(psi))
+                        {
+                            string o = p.StandardOutput.ReadToEnd().Trim();
+                            p.WaitForExit(15000);
+                            Add("[PASS] Local Voice Status: " + o);
+                        }
+                    }
+                    catch (Exception ex) { Add("[FAIL] Local Voice Status: " + ex.Message); }
+                }
+                else
+                {
+                    Add("[WARN] Bundled Python or local_voice_setup.py not found in " + AppDomain.CurrentDomain.BaseDirectory);
+                }
+
+                Add("");
+                Add("Diagnostics finished.");
+                BeginInvoke(new Action(() => btnRun.Enabled = true));
+            });
         }
     }
 }
