@@ -253,9 +253,18 @@ pub fn run_with_output(
         };
     }
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
+    let windows_probe = a.fake && a.text.is_none() && cfg.platform.as_deref() == Some("windows");
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
     let created = c.start(Duration::from_secs(5))?;
+    // The Windows Start menu check shows its stdout: only the missing key
+    // hint, nothing else, and like any bare launch it sends no frame.
+    if windows_probe {
+        if let Some(env) = created.missing_key_env.as_deref() {
+            output(missing_key_fix(env, c.cfg.platform.as_deref()));
+        }
+        return Ok(());
+    }
     output(format!("session {} with {}", created.session, created.brain));
     if verified {
         output("brain verified: it is the brain this launch started".into());
@@ -271,6 +280,12 @@ pub fn run_with_output(
         output(NO_SCREEN_SENT.into());
         return Ok(());
     };
+    // The brain has no key for its model: say how to fix it first, before the
+    // consent question and the first capture (public #2555), instead of only
+    // after both.
+    if let Some(env) = created.missing_key_env.as_deref() {
+        output(missing_key_fix(env, c.cfg.platform.as_deref()));
+    }
     // Real runs: the user accepts the recipients before the first frame.
     if let Some(gate) = &mut hooks.consent {
         // A brain on another machine receives the screen itself.
@@ -337,6 +352,22 @@ pub fn run_with_output(
         output(line);
     }
     outcome
+}
+
+/// How to set the model key the brain is missing. Only a plain variable name
+/// is printed; anything else the brain reports becomes a generic name.
+fn missing_key_fix(env: &str, platform: Option<&str>) -> String {
+    let plain = !env.is_empty() && env.len() <= 128 && env.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    let name = if plain { env } else { "the model API key" };
+    if platform == Some("windows") || !plain {
+        format!(
+            "Missing model key. Set {name} in your user environment variables, then restart the brain and Freefall."
+        )
+    } else {
+        format!(
+            "Missing model key. Run export {name}=<your key>, then restart the brain and Freefall from that terminal."
+        )
+    }
 }
 
 /// Session log lines for the terminal, each with `prefix`. A run whose
