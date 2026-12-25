@@ -1444,6 +1444,11 @@ namespace FreefallGui
             }
 
             string geminiKey = SettingsStore.GetKey("GEMINI_API_KEY");
+            if (SettingsStore.SttEngine == "parakeet")
+            {
+                StartWavRecording();
+                return;
+            }
             bool useGemini = (SettingsStore.SttEngine == "gemini" || SettingsStore.SttEngine == "auto")
                              && !string.IsNullOrWhiteSpace(geminiKey);
             if (useGemini)
@@ -1558,7 +1563,11 @@ namespace FreefallGui
                         SetStep("Recording was too short. Try again.");
                         return;
                     }
-                    string text = TranscribeWithGemini(wavBytes);
+                    string text;
+                    if (SettingsStore.SttEngine == "parakeet")
+                        text = TranscribeWithParakeet(localWav);
+                    else
+                        text = TranscribeWithGemini(wavBytes);
                     if (string.IsNullOrWhiteSpace(text))
                     {
                         SetState(CompanionState.Ready, "Ready");
@@ -1588,6 +1597,38 @@ namespace FreefallGui
                     try { if (!string.IsNullOrEmpty(localWav) && File.Exists(localWav)) File.Delete(localWav); } catch { }
                 }
             });
+        }
+
+        private string TranscribeWithParakeet(string localWavPath)
+        {
+            if (!File.Exists(brainPython))
+                throw new InvalidOperationException("Bundled Python brain not found at " + brainPython);
+            string pyCode =
+                "import asyncio, wave, sys; " +
+                "from freefall.audio import local_speech; " +
+                "prob = local_speech.problem('parakeet:v3'); " +
+                "assert prob is None, prob; " +
+                "w = wave.open(sys.argv[1], 'rb'); pcm = w.readframes(w.getnframes()); rate = w.getframerate(); w.close(); " +
+                "stt = local_speech.LocalTranscription('parakeet:v3', ''); " +
+                "print(asyncio.run(stt.transcribe(pcm, rate)))";
+            var psi = new ProcessStartInfo
+            {
+                FileName = brainPython,
+                Arguments = "-I -B -c \"" + pyCode + "\" \"" + localWavPath + "\"",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            using (var p = Process.Start(psi))
+            {
+                string stdout = p.StandardOutput.ReadToEnd().Trim();
+                string stderr = p.StandardError.ReadToEnd().Trim();
+                p.WaitForExit(60000);
+                if (p.ExitCode != 0)
+                    throw new InvalidOperationException(string.IsNullOrEmpty(stderr) ? "Parakeet failed (exit " + p.ExitCode + ")." : stderr);
+                return stdout;
+            }
         }
 
         private string TranscribeWithGemini(byte[] wavBytes)
@@ -2091,9 +2132,10 @@ namespace FreefallGui
                 BackColor = Color.FromArgb(34, 38, 50),
                 ForeColor = Color.White
             };
-            cmbStt.Items.AddRange(new object[] { "Auto (Gemini → Win)", "Gemini STT", "Windows STT (local)" });
+            cmbStt.Items.AddRange(new object[] { "Auto (Gemini → Win)", "Gemini STT", "Windows STT (local)", "Parakeet (local ONNX)" });
             cmbStt.SelectedIndex = SettingsStore.SttEngine == "gemini" ? 1 :
-                                   SettingsStore.SttEngine == "windows" ? 2 : 0;
+                                   SettingsStore.SttEngine == "windows" ? 2 :
+                                   SettingsStore.SttEngine == "parakeet" ? 3 : 0;
 
             var lblRate = new Label { Text = "Speed", Location = new Point(320, 366), AutoSize = true };
             numTtsRate = new NumericUpDown
@@ -2166,7 +2208,7 @@ namespace FreefallGui
 
             var btnParakeet = new Button
             {
-                Text = "Parakeet Status",
+                Text = "Parakeet Model",
                 Location = new Point(20, 494),
                 Size = new Size(130, 28),
                 FlatStyle = FlatStyle.Flat,
@@ -2177,14 +2219,64 @@ namespace FreefallGui
             btnParakeet.FlatAppearance.BorderColor = Color.FromArgb(60, 68, 86);
             btnParakeet.Click += (s, e) =>
             {
-                MessageBox.Show(
-                    this,
-                    "NVIDIA Parakeet TDT 0.6B v3 (local ONNX, ~670 MB + 121 MB runtime) is optional and not pre-bundled in the Windows installer.\n\n" +
-                    "Recommended right now: 'Gemini STT' (supports English, Hindi, Telugu with your existing Gemini key, zero extra download) or 'Windows STT (local)' (offline).\n\n" +
-                    "For Parakeet on Python 3.12/3.13, install the optional 'local-stt' extra and download 'parakeet:v3'.",
-                    "Local Speech Model (Parakeet)",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Information);
+                string py = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "brain", "python", "python.exe");
+                if (!File.Exists(py))
+                {
+                    MessageBox.Show(this, "Bundled Python brain not found.", "Parakeet Model", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                btnParakeet.Enabled = false;
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    try
+                    {
+                        var psi = new ProcessStartInfo
+                        {
+                            FileName = py,
+                            Arguments = "-I -B -m freefall.cli speech-model status",
+                            UseShellExecute = false,
+                            CreateNoWindow = true,
+                            RedirectStandardOutput = true,
+                            RedirectStandardError = true
+                        };
+                        using (var p = Process.Start(psi))
+                        {
+                            string outText = p.StandardOutput.ReadToEnd().Trim();
+                            string errText = p.StandardError.ReadToEnd().Trim();
+                            p.WaitForExit(15000);
+                            bool needsRuntime = outText.Contains("needs-runtime");
+                            bool ready = outText.Contains("parakeet:v3 ready");
+                            string msg = ready
+                                ? "NVIDIA Parakeet TDT 0.6B v3 is INSTALLED and READY for offline local transcription.\n\nSelect 'Parakeet (local ONNX)' in Speech Engine to use it."
+                                : needsRuntime
+                                    ? "Live check result from freefall.cli:\n" + outText + "\n\n" +
+                                      "The optional 'local-stt' ONNX runtime (onnx-asr, onnxruntime, ~121 MB) is not bundled in this Windows installer.\n\n" +
+                                      "Use 'Gemini STT' (works now with your Gemini key for en/hi/te) or 'Windows STT (local)' (offline)."
+                                    : "Live check result from freefall.cli:\n" + outText + "\n\n" +
+                                      "Would you like to download & SHA-256 verify parakeet:v3 (~670 MB) now?";
+                            BeginInvoke(new Action(() =>
+                            {
+                                if (!ready && !needsRuntime)
+                                {
+                                    var dr = MessageBox.Show(this, msg, "Parakeet Local STT", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                                    if (dr == DialogResult.Yes) InstallParakeetAsync(py);
+                                }
+                                else
+                                {
+                                    MessageBox.Show(this, msg + (string.IsNullOrEmpty(errText) ? "" : "\n\n" + errText), "Parakeet Local STT", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                                }
+                            }));
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        BeginInvoke(new Action(() => MessageBox.Show(this, "Parakeet check failed: " + ex.Message, "Parakeet Local STT", MessageBoxButtons.OK, MessageBoxIcon.Warning)));
+                    }
+                    finally
+                    {
+                        BeginInvoke(new Action(() => btnParakeet.Enabled = true));
+                    }
+                });
             };
 
             var btnWizard = new Button
@@ -2294,7 +2386,8 @@ namespace FreefallGui
                                           cmbLang.SelectedIndex == 2 ? "hi" :
                                           cmbLang.SelectedIndex == 3 ? "te" : "";
             SettingsStore.SttEngine = cmbStt.SelectedIndex == 1 ? "gemini" :
-                                      cmbStt.SelectedIndex == 2 ? "windows" : "auto";
+                                      cmbStt.SelectedIndex == 2 ? "windows" :
+                                      cmbStt.SelectedIndex == 3 ? "parakeet" : "auto";
             SettingsStore.TtsRate = (int)numTtsRate.Value;
             SettingsStore.TtsVolume = (int)numTtsVol.Value;
             SettingsStore.TtsVoice = cmbVoice.SelectedIndex > 0 ? cmbVoice.SelectedItem.ToString() : "";
@@ -2304,6 +2397,42 @@ namespace FreefallGui
             SettingsStore.Save();
             DialogResult = DialogResult.OK;
             Close();
+        }
+
+        private void InstallParakeetAsync(string py)
+        {
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = py,
+                        Arguments = "-I -B -m freefall.cli speech-model install parakeet:v3",
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    };
+                    using (var p = Process.Start(psi))
+                    {
+                        string outText = p.StandardOutput.ReadToEnd().Trim();
+                        string errText = p.StandardError.ReadToEnd().Trim();
+                        p.WaitForExit();
+                        BeginInvoke(new Action(() =>
+                        {
+                            if (p.ExitCode == 0 && outText.Contains("ready"))
+                                MessageBox.Show(this, "Parakeet TDT 0.6B v3 installed and verified!", "Parakeet Local STT", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                            else
+                                MessageBox.Show(this, "Parakeet install failed:\n" + outText + "\n" + errText, "Parakeet Local STT", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        }));
+                    }
+                }
+                catch (Exception ex)
+                {
+                    BeginInvoke(new Action(() => MessageBox.Show(this, "Parakeet install error: " + ex.Message, "Parakeet Local STT", MessageBoxButtons.OK, MessageBoxIcon.Warning)));
+                }
+            });
         }
     }
 
