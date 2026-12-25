@@ -251,8 +251,9 @@ jobs:
             /reference:System.Security.dll "/reference:$speechDll" `
             "$guiSrc"
           if ($LASTEXITCODE -ne 0) { throw "FreefallApp.exe compilation failed" }
+          Copy-Item -LiteralPath (Resolve-Path "windows-gui\local_voice_setup.py").Path -Destination (Join-Path (Resolve-Path "clients\windows\packaging\out\stage").Path "local_voice_setup.py") -Force
 
-          # Package portable ZIP (now includes FreefallApp.exe)
+          # Package portable ZIP (now includes FreefallApp.exe and local_voice_setup.py)
           Compress-Archive -Path "clients/windows/packaging/out/stage/*" -DestinationPath out/Freefall-windows-x64.zip -Force
 
           # Package normal Windows installer (Freefall-Setup-x64.exe) via Inno Setup
