@@ -200,12 +200,16 @@ def cmd_status() -> int:
     pk_rt = check_parakeet_runtime()
     pk_model = pk_rt and parakeet_model_ready()
     pp_ok = check_piper_runtime()
-    log(json.dumps({
-        "parakeet_runtime": pk_rt,
-        "parakeet_model": pk_model,
-        "piper_ready": pp_ok,
-        "piper_voice": PIPER_VOICE_NAME,
-    }))
+    log(
+        json.dumps(
+            {
+                "parakeet_runtime": pk_rt,
+                "parakeet_model": pk_model,
+                "piper_ready": pp_ok,
+                "piper_voice": PIPER_VOICE_NAME,
+            }
+        )
+    )
     return 0
 
 
@@ -300,7 +304,9 @@ def cmd_speak(text: str, out_wav: str, length_scale: float = 1.0) -> int:
 
 def main(argv: list[str]) -> int:
     if len(argv) < 2:
-        log("usage: local_voice_setup.py status|install-parakeet-runtime|install-parakeet-model|remove-parakeet-model|install-piper|transcribe|speak")
+        log(
+            "usage: local_voice_setup.py status|install-parakeet-runtime|install-parakeet-model|remove-parakeet-model|install-piper|transcribe|speak"
+        )
         return 2
     cmd = argv[1]
     try:
