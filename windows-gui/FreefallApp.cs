@@ -1297,29 +1297,50 @@ namespace FreefallGui
                     string outWav = Path.Combine(Path.GetTempPath(), "freefall_tts_" + Guid.NewGuid().ToString("N") + ".wav");
                     try
                     {
+                        int vol = Math.Max(0, Math.Min(100, SettingsStore.TtsVolume));
                         var psi = new ProcessStartInfo
                         {
                             FileName = brainPython,
-                            Arguments = "-I -B \"" + helper + "\" speak \"" + safe.Replace("\"", "'") + "\" \"" + outWav + "\" " + scale.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture),
+                            Arguments = "-I -B \"" + helper + "\" speak \"" + safe.Replace("\"", "'") + "\" \"" + outWav + "\" " + scale.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture) + " " + vol,
                             UseShellExecute = false,
                             CreateNoWindow = true,
                             RedirectStandardOutput = true,
                             RedirectStandardError = true
                         };
+                        bool ok = false;
                         using (var p = Process.Start(psi))
                         {
-                            p.WaitForExit(30000);
-                            if (p.ExitCode == 0 && File.Exists(outWav) && !isClosing)
+                            if (p != null)
                             {
-                                piperPlayer = new System.Media.SoundPlayer(outWav);
-                                piperPlayer.PlaySync();
+                                bool exited = p.WaitForExit(30000);
+                                if (!exited)
+                                {
+                                    try { p.Kill(); p.WaitForExit(1000); } catch { }
+                                    Log("Piper TTS timed out after 30s; falling back to Windows TTS.", AccentAmber);
+                                }
+                                else if (p.ExitCode == 0 && File.Exists(outWav) && !isClosing)
+                                {
+                                    ok = true;
+                                }
+                                else if (p.ExitCode != 0)
+                                {
+                                    string err = "";
+                                    try { err = p.StandardError.ReadToEnd().Trim(); } catch { }
+                                    if (!string.IsNullOrEmpty(err))
+                                        Log("Piper TTS error: " + err, AccentAmber);
+                                }
                             }
-                            else if (synthesizer != null && !isClosing)
-                            {
-                                synthesizer.Rate = SettingsStore.TtsRate;
-                                synthesizer.Volume = Math.Max(0, Math.Min(100, SettingsStore.TtsVolume));
-                                synthesizer.SpeakAsync(safe);
-                            }
+                        }
+                        if (ok && !isClosing)
+                        {
+                            piperPlayer = new System.Media.SoundPlayer(outWav);
+                            piperPlayer.PlaySync();
+                        }
+                        else if (synthesizer != null && !isClosing)
+                        {
+                            synthesizer.Rate = SettingsStore.TtsRate;
+                            synthesizer.Volume = vol;
+                            synthesizer.SpeakAsync(safe);
                         }
                     }
                     catch { }
@@ -1672,9 +1693,22 @@ namespace FreefallGui
             };
             using (var p = Process.Start(psi))
             {
-                string stdout = p.StandardOutput.ReadToEnd().Trim();
-                string stderr = p.StandardError.ReadToEnd().Trim();
-                p.WaitForExit(120000);
+                if (p == null)
+                    throw new InvalidOperationException("Failed to start Parakeet worker process.");
+                var outSb = new StringBuilder();
+                var errSb = new StringBuilder();
+                p.OutputDataReceived += (s, ev) => { if (ev.Data != null) outSb.AppendLine(ev.Data); };
+                p.ErrorDataReceived += (s, ev) => { if (ev.Data != null) errSb.AppendLine(ev.Data); };
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+                bool exited = p.WaitForExit(120000);
+                if (!exited)
+                {
+                    try { p.Kill(); p.WaitForExit(1000); } catch { }
+                    throw new InvalidOperationException("Parakeet transcription timed out after 120s.");
+                }
+                string stdout = outSb.ToString().Trim();
+                string stderr = errSb.ToString().Trim();
                 if (p.ExitCode != 0)
                     throw new InvalidOperationException(string.IsNullOrEmpty(stderr) ? stdout : stderr);
                 return stdout;
@@ -1703,6 +1737,7 @@ namespace FreefallGui
             string url = "https://generativelanguage.googleapis.com/v1beta/models/" + Uri.EscapeDataString(model) + ":generateContent";
             byte[] body = Encoding.UTF8.GetBytes(json);
             int[] backoffMs = { 800, 1800, 3500 };
+            var rng = new Random();
             for (int attempt = 0; ; attempt++)
             {
                 try
@@ -1731,7 +1766,15 @@ namespace FreefallGui
                     bool transient = code == 429 || code == 500 || code == 502 || code == 503 || code == 504;
                     if (!transient || attempt >= backoffMs.Length || isClosing)
                         throw;
-                    Thread.Sleep(backoffMs[attempt]);
+                    int delayMs = backoffMs[attempt] + rng.Next(0, 250);
+                    if (hr != null)
+                    {
+                        int raSec;
+                        string ra = hr.Headers["Retry-After"];
+                        if (!string.IsNullOrEmpty(ra) && int.TryParse(ra.Trim(), out raSec) && raSec > 0)
+                            delayMs = Math.Min(10000, raSec * 1000);
+                    }
+                    Thread.Sleep(delayMs);
                 }
             }
         }
