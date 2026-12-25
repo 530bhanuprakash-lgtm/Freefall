@@ -172,6 +172,7 @@ def check_parakeet_runtime() -> bool:
         import numpy  # noqa: F401
         import onnx_asr  # noqa: F401
         import onnxruntime  # noqa: F401
+
         return True
     except Exception:
         return False
@@ -268,6 +269,7 @@ def cmd_transcribe(wav_path: str) -> int:
         raise RuntimeError("Parakeet model not installed. Click 'Parakeet Model' in Settings.")
     import numpy as np
     import onnx_asr
+
     with wave.open(wav_path, "rb") as w:
         rate = w.getframerate()
         raw = w.readframes(w.getnframes())
