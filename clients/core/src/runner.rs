@@ -291,27 +291,22 @@ pub fn run_with_output(
     let start = Instant::now();
     let mut printed_results = 0usize;
     let mut printed_said = 0usize;
-    let outcome = wait_for_task_with_progress(
-        &mut c,
-        Duration::from_secs(a.seconds),
-        || start.elapsed(),
-        &mut |c| {
-            while printed_results < c.results.len() {
-                let r = &c.results[printed_results];
-                output(format!(
-                    "{} ok={} {}",
-                    r.cmd_id,
-                    r.ok,
-                    r.error.as_deref().unwrap_or_default()
-                ));
-                printed_results += 1;
-            }
-            while printed_said < c.said.len() {
-                output(format!("say: {}", c.said[printed_said]));
-                printed_said += 1;
-            }
-        },
-    );
+    let outcome = wait_for_task_with_progress(&mut c, Duration::from_secs(a.seconds), || start.elapsed(), &mut |c| {
+        while printed_results < c.results.len() {
+            let r = &c.results[printed_results];
+            output(format!(
+                "{} ok={} {}",
+                r.cmd_id,
+                r.ok,
+                r.error.as_deref().unwrap_or_default()
+            ));
+            printed_results += 1;
+        }
+        while printed_said < c.said.len() {
+            output(format!("say: {}", c.said[printed_said]));
+            printed_said += 1;
+        }
+    });
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
