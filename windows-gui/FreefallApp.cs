@@ -584,6 +584,7 @@ namespace FreefallGui
 
         private SpeechRecognitionEngine recognizer;
         private SpeechSynthesizer synthesizer;
+        private System.Media.SoundPlayer piperPlayer;
         private bool isListening;
         private bool isRecordingWav;
         private bool isSpeaking;
@@ -1276,12 +1277,66 @@ namespace FreefallGui
 
         private void SpeakAsync(string text)
         {
-            if (!SettingsStore.SpeakReplies || synthesizer == null || string.IsNullOrWhiteSpace(text)) return;
+            if (!SettingsStore.SpeakReplies || string.IsNullOrWhiteSpace(text)) return;
+            string safe = SettingsStore.Redact(text);
+            // Echo guard: never record while speaking aloud.
+            if (isListening || isRecordingWav) StopVoice();
+            try { if (synthesizer != null) synthesizer.SpeakAsyncCancelAll(); } catch { }
+            try { if (piperPlayer != null) piperPlayer.Stop(); } catch { }
+
+            string helper = Path.Combine(baseDir, "local_voice_setup.py");
+            string piperModel = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Freefall", "piper", "voices", "en_US-lessac-medium.onnx");
+            if (File.Exists(brainPython) && File.Exists(helper) && File.Exists(piperModel))
+            {
+                isSpeaking = true;
+                double scale = Math.Max(0.6, Math.Min(1.6, 1.0 - (SettingsStore.TtsRate * 0.1)));
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    string outWav = Path.Combine(Path.GetTempPath(), "freefall_tts_" + Guid.NewGuid().ToString("N") + ".wav");
+                    try
+                    {
+                        var psi = new ProcessStartInfo
+                        {
+                            FileName = brainPython,
+                            Arguments = "-I -B \"" + helper + "\" speak \"" + safe.Replace("\"", "'") + "\" \"" + outWav + "\" " + scale.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture),
+                            UseShellExecute = false,
+                            CreateNoWindow = true,
+                            RedirectStandardOutput = true,
+                            RedirectStandardError = true
+                        };
+                        using (var p = Process.Start(psi))
+                        {
+                            p.WaitForExit(30000);
+                            if (p.ExitCode == 0 && File.Exists(outWav) && !isClosing)
+                            {
+                                piperPlayer = new System.Media.SoundPlayer(outWav);
+                                piperPlayer.PlaySync();
+                            }
+                            else if (synthesizer != null && !isClosing)
+                            {
+                                synthesizer.Rate = SettingsStore.TtsRate;
+                                synthesizer.Volume = Math.Max(0, Math.Min(100, SettingsStore.TtsVolume));
+                                synthesizer.SpeakAsync(safe);
+                            }
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        isSpeaking = false;
+                        try { if (File.Exists(outWav)) File.Delete(outWav); } catch { }
+                        if (SettingsStore.ContinuousVoice && !isClosing)
+                            BeginInvoke(new Action(() => { continuousTimer.Stop(); continuousTimer.Start(); }));
+                    }
+                });
+                return;
+            }
+
+            if (synthesizer == null) return;
             try
             {
-                // Echo guard: never record while speaking aloud.
-                if (isListening || isRecordingWav) StopVoice();
-                synthesizer.SpeakAsyncCancelAll();
                 synthesizer.Rate = SettingsStore.TtsRate;
                 synthesizer.Volume = Math.Max(0, Math.Min(100, SettingsStore.TtsVolume));
                 if (!string.IsNullOrWhiteSpace(SettingsStore.TtsVoice))
@@ -1289,7 +1344,7 @@ namespace FreefallGui
                     try { synthesizer.SelectVoice(SettingsStore.TtsVoice); } catch { }
                 }
                 isSpeaking = true;
-                synthesizer.SpeakAsync(SettingsStore.Redact(text));
+                synthesizer.SpeakAsync(safe);
             }
             catch { isSpeaking = false; }
         }
@@ -1603,18 +1658,13 @@ namespace FreefallGui
         {
             if (!File.Exists(brainPython))
                 throw new InvalidOperationException("Bundled Python brain not found at " + brainPython);
-            string pyCode =
-                "import asyncio, wave, sys; " +
-                "from freefall.audio import local_speech; " +
-                "prob = local_speech.problem('parakeet:v3'); " +
-                "assert prob is None, prob; " +
-                "w = wave.open(sys.argv[1], 'rb'); pcm = w.readframes(w.getnframes()); rate = w.getframerate(); w.close(); " +
-                "stt = local_speech.LocalTranscription('parakeet:v3', ''); " +
-                "print(asyncio.run(stt.transcribe(pcm, rate)))";
+            string helper = Path.Combine(baseDir, "local_voice_setup.py");
+            if (!File.Exists(helper))
+                throw new InvalidOperationException("local_voice_setup.py not found at " + helper);
             var psi = new ProcessStartInfo
             {
                 FileName = brainPython,
-                Arguments = "-I -B -c \"" + pyCode + "\" \"" + localWavPath + "\"",
+                Arguments = "-I -B \"" + helper + "\" transcribe \"" + localWavPath + "\"",
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
@@ -1624,9 +1674,9 @@ namespace FreefallGui
             {
                 string stdout = p.StandardOutput.ReadToEnd().Trim();
                 string stderr = p.StandardError.ReadToEnd().Trim();
-                p.WaitForExit(60000);
+                p.WaitForExit(120000);
                 if (p.ExitCode != 0)
-                    throw new InvalidOperationException(string.IsNullOrEmpty(stderr) ? "Parakeet failed (exit " + p.ExitCode + ")." : stderr);
+                    throw new InvalidOperationException(string.IsNullOrEmpty(stderr) ? stdout : stderr);
                 return stdout;
             }
         }
@@ -1651,22 +1701,38 @@ namespace FreefallGui
             string json = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"inline_data\":{\"mime_type\":\"audio/wav\",\"data\":\"" + b64 + "\"}},{\"text\":\"" + JsonEscape(prompt) + "\"}]}],\"generationConfig\":{\"temperature\":0.0,\"maxOutputTokens\":256}}";
 
             string url = "https://generativelanguage.googleapis.com/v1beta/models/" + Uri.EscapeDataString(model) + ":generateContent";
-            var req = (HttpWebRequest)WebRequest.Create(url);
-            req.Method = "POST";
-            req.ContentType = "application/json";
-            req.Headers["x-goog-api-key"] = key;
-            req.Timeout = 30000;
             byte[] body = Encoding.UTF8.GetBytes(json);
-            req.ContentLength = body.Length;
-            using (var s = req.GetRequestStream()) s.Write(body, 0, body.Length);
-
-            using (var resp = (HttpWebResponse)req.GetResponse())
-            using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+            int[] backoffMs = { 800, 1800, 3500 };
+            for (int attempt = 0; ; attempt++)
             {
-                string raw = sr.ReadToEnd();
-                var m = Regex.Match(raw, "\"text\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
-                if (!m.Success) return "";
-                return Regex.Unescape(m.Groups[1].Value).Trim();
+                try
+                {
+                    var req = (HttpWebRequest)WebRequest.Create(url);
+                    req.Method = "POST";
+                    req.ContentType = "application/json";
+                    req.Headers["x-goog-api-key"] = key;
+                    req.Timeout = 30000;
+                    req.ContentLength = body.Length;
+                    using (var s = req.GetRequestStream()) s.Write(body, 0, body.Length);
+
+                    using (var resp = (HttpWebResponse)req.GetResponse())
+                    using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    {
+                        string raw = sr.ReadToEnd();
+                        var m = Regex.Match(raw, "\"text\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+                        if (!m.Success) return "";
+                        return Regex.Unescape(m.Groups[1].Value).Trim();
+                    }
+                }
+                catch (WebException wex)
+                {
+                    var hr = wex.Response as HttpWebResponse;
+                    int code = hr != null ? (int)hr.StatusCode : 0;
+                    bool transient = code == 429 || code == 500 || code == 502 || code == 503 || code == 504;
+                    if (!transient || attempt >= backoffMs.Length || isClosing)
+                        throw;
+                    Thread.Sleep(backoffMs[attempt]);
+                }
             }
         }
 
@@ -1846,6 +1912,7 @@ namespace FreefallGui
             if (continuousTimer != null) continuousTimer.Stop();
             StopVoice();
             try { if (annotationOverlay != null) annotationOverlay.ClearAll(); } catch { }
+            try { if (piperPlayer != null) piperPlayer.Stop(); } catch { }
             try { if (synthesizer != null) synthesizer.SpeakAsyncCancelAll(); } catch { }
             try
             {
@@ -2208,9 +2275,9 @@ namespace FreefallGui
 
             var btnParakeet = new Button
             {
-                Text = "Parakeet Model",
+                Text = "Install Local Voice",
                 Location = new Point(20, 494),
-                Size = new Size(130, 28),
+                Size = new Size(136, 28),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = Color.FromArgb(34, 38, 50),
                 ForeColor = Color.White,
@@ -2220,57 +2287,43 @@ namespace FreefallGui
             btnParakeet.Click += (s, e) =>
             {
                 string py = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "brain", "python", "python.exe");
-                if (!File.Exists(py))
+                string helper = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "local_voice_setup.py");
+                if (!File.Exists(py) || !File.Exists(helper))
                 {
-                    MessageBox.Show(this, "Bundled Python brain not found.", "Parakeet Model", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show(this, "Bundled Python or local_voice_setup.py not found.", "Local Voice Setup", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
+                var dr = MessageBox.Show(
+                    this,
+                    "Install optional offline local voice components?\n\n" +
+                    "• Yes = Install BOTH Piper neural TTS (~120 MB) and Parakeet TDT 0.6B v3 STT (~670 MB, SHA-256 verified).\n" +
+                    "• No = Install Piper neural TTS only (fast, offline natural voice).\n" +
+                    "• Cancel = Keep using Gemini STT + Windows SpeechSynthesizer.",
+                    "Local Voice Runtime (No PowerShell Required)",
+                    MessageBoxButtons.YesNoCancel,
+                    MessageBoxIcon.Question);
+                if (dr == DialogResult.Cancel) return;
                 btnParakeet.Enabled = false;
+                string cmdArg = dr == DialogResult.Yes ? "install-parakeet-model" : "install-piper";
                 ThreadPool.QueueUserWorkItem(_ =>
                 {
                     try
                     {
-                        var psi = new ProcessStartInfo
-                        {
-                            FileName = py,
-                            Arguments = "-I -B -m freefall.cli speech-model status",
-                            UseShellExecute = false,
-                            CreateNoWindow = true,
-                            RedirectStandardOutput = true,
-                            RedirectStandardError = true
-                        };
-                        using (var p = Process.Start(psi))
-                        {
-                            string outText = p.StandardOutput.ReadToEnd().Trim();
-                            string errText = p.StandardError.ReadToEnd().Trim();
-                            p.WaitForExit(15000);
-                            bool needsRuntime = outText.Contains("needs-runtime");
-                            bool ready = outText.Contains("parakeet:v3 ready");
-                            string msg = ready
-                                ? "NVIDIA Parakeet TDT 0.6B v3 is INSTALLED and READY for offline local transcription.\n\nSelect 'Parakeet (local ONNX)' in Speech Engine to use it."
-                                : needsRuntime
-                                    ? "Live check result from freefall.cli:\n" + outText + "\n\n" +
-                                      "The optional 'local-stt' ONNX runtime (onnx-asr, onnxruntime, ~121 MB) is not bundled in this Windows installer.\n\n" +
-                                      "Use 'Gemini STT' (works now with your Gemini key for en/hi/te) or 'Windows STT (local)' (offline)."
-                                    : "Live check result from freefall.cli:\n" + outText + "\n\n" +
-                                      "Would you like to download & SHA-256 verify parakeet:v3 (~670 MB) now?";
-                            BeginInvoke(new Action(() =>
-                            {
-                                if (!ready && !needsRuntime)
-                                {
-                                    var dr = MessageBox.Show(this, msg, "Parakeet Local STT", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-                                    if (dr == DialogResult.Yes) InstallParakeetAsync(py);
-                                }
-                                else
-                                {
-                                    MessageBox.Show(this, msg + (string.IsNullOrEmpty(errText) ? "" : "\n\n" + errText), "Parakeet Local STT", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                                }
-                            }));
-                        }
+                        RunHelper(py, helper, "install-piper");
+                        if (cmdArg == "install-parakeet-model")
+                            RunHelper(py, helper, "install-parakeet-model");
+                        BeginInvoke(new Action(() => MessageBox.Show(
+                            this,
+                            "Local voice installation completed & SHA-256 verified!\n\n" +
+                            "Piper neural TTS is now active automatically for spoken replies." +
+                            (cmdArg == "install-parakeet-model" ? "\nSelect 'Parakeet (local ONNX)' in Speech Engine to use offline Parakeet STT." : ""),
+                            "Local Voice Ready",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Information)));
                     }
                     catch (Exception ex)
                     {
-                        BeginInvoke(new Action(() => MessageBox.Show(this, "Parakeet check failed: " + ex.Message, "Parakeet Local STT", MessageBoxButtons.OK, MessageBoxIcon.Warning)));
+                        BeginInvoke(new Action(() => MessageBox.Show(this, "Local voice install failed:\n" + ex.Message, "Local Voice Setup", MessageBoxButtons.OK, MessageBoxIcon.Warning)));
                     }
                     finally
                     {
@@ -2399,40 +2452,25 @@ namespace FreefallGui
             Close();
         }
 
-        private void InstallParakeetAsync(string py)
+        private static void RunHelper(string py, string helper, string arg)
         {
-            ThreadPool.QueueUserWorkItem(_ =>
+            var psi = new ProcessStartInfo
             {
-                try
-                {
-                    var psi = new ProcessStartInfo
-                    {
-                        FileName = py,
-                        Arguments = "-I -B -m freefall.cli speech-model install parakeet:v3",
-                        UseShellExecute = false,
-                        CreateNoWindow = true,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true
-                    };
-                    using (var p = Process.Start(psi))
-                    {
-                        string outText = p.StandardOutput.ReadToEnd().Trim();
-                        string errText = p.StandardError.ReadToEnd().Trim();
-                        p.WaitForExit();
-                        BeginInvoke(new Action(() =>
-                        {
-                            if (p.ExitCode == 0 && outText.Contains("ready"))
-                                MessageBox.Show(this, "Parakeet TDT 0.6B v3 installed and verified!", "Parakeet Local STT", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                            else
-                                MessageBox.Show(this, "Parakeet install failed:\n" + outText + "\n" + errText, "Parakeet Local STT", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                        }));
-                    }
-                }
-                catch (Exception ex)
-                {
-                    BeginInvoke(new Action(() => MessageBox.Show(this, "Parakeet install error: " + ex.Message, "Parakeet Local STT", MessageBoxButtons.OK, MessageBoxIcon.Warning)));
-                }
-            });
+                FileName = py,
+                Arguments = "-I -B \"" + helper + "\" " + arg,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            using (var p = Process.Start(psi))
+            {
+                string stdout = p.StandardOutput.ReadToEnd();
+                string stderr = p.StandardError.ReadToEnd();
+                p.WaitForExit();
+                if (p.ExitCode != 0)
+                    throw new InvalidOperationException(string.IsNullOrWhiteSpace(stderr) ? stdout : stderr);
+            }
         }
     }
 
