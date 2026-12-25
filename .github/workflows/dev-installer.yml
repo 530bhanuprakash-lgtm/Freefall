@@ -33,7 +33,7 @@ jobs:
 
           $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
           $speechDll = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WPF\System.Speech.dll"
-          $guiSrc = (Resolve-Path "windows-gui\FreefallApp.cs").Path
+          $guiSrc = (Get-ChildItem "windows-gui\*.cs" | ForEach-Object { $_.FullName })
           $guiManifest = (Resolve-Path "windows-gui\app.manifest").Path
           $stageFull = (Resolve-Path "clients\windows\packaging\out\stage").Path
           $guiOut = Join-Path $stageFull "FreefallApp.exe"

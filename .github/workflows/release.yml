@@ -243,7 +243,7 @@ jobs:
           # Compile native Windows floating companion GUI (no PowerShell needed for end users)
           $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
           $speechDll = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WPF\System.Speech.dll"
-          $guiSrc = (Resolve-Path "windows-gui\FreefallApp.cs").Path
+          $guiSrc = (Get-ChildItem "windows-gui\*.cs" | ForEach-Object { $_.FullName })
           $guiManifest = (Resolve-Path "windows-gui\app.manifest").Path
           $guiOut = Join-Path (Resolve-Path "clients\windows\packaging\out\stage").Path "FreefallApp.exe"
           & $csc /nologo /target:winexe /optimize+ `

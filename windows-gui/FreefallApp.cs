@@ -22,8 +22,15 @@ namespace FreefallGui
         private static Mutex instanceMutex;
 
         [STAThread]
-        static void Main()
+        static void Main(string[] args)
         {
+            if (args != null && args.Length >= 2 && string.Equals(args[0], "--shot", StringComparison.OrdinalIgnoreCase))
+            {
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                ShotRenderer.RenderAll(args[1]);
+                return;
+            }
             bool createdNew;
             instanceMutex = new Mutex(true, @"Local\FreefallWindowsApp_SingleInstance", out createdNew);
             if (!createdNew)
@@ -85,6 +92,7 @@ namespace FreefallGui
         public static bool ContinuousVoice = false;
         public static bool StartWithWindows = false;
         public static bool OnboardingDone = false;
+        public static string ThemeMode = "light"; // "light", "dark", "system"
         public static Dictionary<string, string> Keys = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         public static void Load()
@@ -116,6 +124,7 @@ namespace FreefallGui
                         else if (k == "CONTINUOUS_VOICE") ContinuousVoice = v == "1";
                         else if (k == "START_WITH_WIN") StartWithWindows = v == "1";
                         else if (k == "ONBOARDING_DONE") OnboardingDone = v == "1";
+                        else if (k == "THEME_MODE" && !string.IsNullOrEmpty(v)) ThemeMode = v;
                         else if (k.StartsWith("KEY:")) Keys[k.Substring(4)] = v;
                     }
                 }
@@ -159,6 +168,7 @@ namespace FreefallGui
                 sb.Append("CONTINUOUS_VOICE=").Append(ContinuousVoice ? "1" : "0").Append('\n');
                 sb.Append("START_WITH_WIN=").Append(StartWithWindows ? "1" : "0").Append('\n');
                 sb.Append("ONBOARDING_DONE=").Append(OnboardingDone ? "1" : "0").Append('\n');
+                sb.Append("THEME_MODE=").Append(ThemeMode ?? "light").Append('\n');
                 foreach (var kv in Keys)
                 {
                     if (!string.IsNullOrWhiteSpace(kv.Value))
@@ -248,8 +258,9 @@ namespace FreefallGui
 
         private readonly System.Windows.Forms.Timer followTimer;
         private string badgeText = "";
-        private Color badgeColor = Color.FromArgb(59, 130, 246);
+        private Color badgeColor = Color.FromArgb(0xFF, 0x72, 0x46);
         private float pulsePhase = 0f;
+        private DropBuddyState buddyState = DropBuddyState.Working;
 
         public CursorBadgeForm()
         {
@@ -259,16 +270,16 @@ namespace FreefallGui
             DoubleBuffered = true;
             BackColor = Color.Magenta;
             TransparencyKey = Color.Magenta;
-            Size = new Size(192, 40);
+            Size = new Size(192, 68);
             StartPosition = FormStartPosition.Manual;
 
-            followTimer = new System.Windows.Forms.Timer { Interval = 20 };
+            followTimer = new System.Windows.Forms.Timer { Interval = 24 };
             followTimer.Tick += (s, e) =>
             {
                 Point p = Cursor.Position;
                 // Rest offset from macOS Theme.Buddy.restOffset (24, 20)
-                Location = new Point(p.X + 24, p.Y + 20);
-                pulsePhase += 0.22f;
+                Location = new Point(p.X + 20, p.Y + 18);
+                pulsePhase += 0.24f;
                 Invalidate();
             };
         }
@@ -287,12 +298,19 @@ namespace FreefallGui
 
         public void ShowState(string text, Color color)
         {
-            badgeText = text;
+            badgeText = text ?? "";
             badgeColor = color;
+            string low = badgeText.ToLowerInvariant();
+            if (low.Contains("listen")) buddyState = DropBuddyState.Listening;
+            else if (low.Contains("think")) buddyState = DropBuddyState.Thinking;
+            else if (low.Contains("pause") || low.Contains("wait")) buddyState = DropBuddyState.Paused;
+            else if (low.Contains("error") || low.Contains("fail") || low.Contains("can't")) buddyState = DropBuddyState.Error;
+            else if (low.Contains("done")) buddyState = DropBuddyState.Done;
+            else buddyState = DropBuddyState.Working;
             if (!Visible)
             {
                 Point p = Cursor.Position;
-                Location = new Point(p.X + 18, p.Y + 18);
+                Location = new Point(p.X + 20, p.Y + 18);
                 Show();
             }
             if (!followTimer.Enabled) followTimer.Start();
@@ -311,34 +329,33 @@ namespace FreefallGui
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Color.Magenta);
 
-            // DropMark teardrop buddy (macOS Theme.Buddy.size = 28)
-            var dropRect = new RectangleF(4, 6, 26, 26);
-            float pulse = (float)(Math.Sin(pulsePhase) * 2.5 + 2.5);
-            using (var halo = new SolidBrush(Color.FromArgb(65, badgeColor)))
-                g.FillEllipse(halo, dropRect.X - pulse, dropRect.Y - pulse, dropRect.Width + pulse * 2, dropRect.Height + pulse * 2);
-            using (var dropPath = DropShapePath(dropRect))
-            using (var grad = new LinearGradientBrush(dropRect, Color.FromArgb(0xFF, 0x9C, 0x73), badgeColor, 45f))
-            using (var stroke = new Pen(Color.FromArgb(230, 255, 255, 255), 1.4f))
+            // DropMark teardrop buddy centered above floating pill (macOS states-dark.png)
+            var dropRect = new RectangleF(Width / 2f - 14f, 6f, 28f, 28f);
+            DropPainter.DrawDrop(g, dropRect, buddyState, pulsePhase, true);
+
+            // Floating dark rounded status pill beneath the Drop
+            int pillW = Math.Min(Width - 8, Math.Max(94, badgeText.Length * 7 + 44));
+            var pr = new RectangleF(Width / 2f - pillW / 2f, 40f, pillW, 24f);
+            using (var pp = UiTheme.RoundedPath(pr, 12f))
+            using (var bg = new SolidBrush(Color.FromArgb(242, 0x1D, 0x1F, 0x26)))
+            using (var border = new Pen(Color.FromArgb(145, 0x3E, 0x42, 0x50), 1f))
             {
-                g.FillPath(grad, dropPath);
-                g.DrawPath(stroke, dropPath);
+                g.FillPath(bg, pp);
+                g.DrawPath(border, pp);
             }
 
-            // Status pill beside the DropMark
-            var rect = new Rectangle(36, 6, Width - 39, 28);
-            using (var path = RoundedRect(rect, 12))
-            using (var bg = new SolidBrush(Color.FromArgb(238, 0x1D, 0x1F, 0x26)))
-            using (var border = new Pen(Color.FromArgb(140, badgeColor), 1.2f))
-            {
-                g.FillPath(bg, path);
-                g.DrawPath(border, path);
-            }
+            using (var dbr = new SolidBrush(badgeColor))
+                g.FillEllipse(dbr, pr.X + 9f, pr.Y + 8.5f, 7f, 7f);
 
-            using (var font = new Font("Segoe UI", 8.5f, FontStyle.Bold))
+            var sfC = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+            using (var font = new Font("Segoe UI Semibold", 7.8f))
             using (var brush = new SolidBrush(Color.FromArgb(0xF3, 0xF4, 0xF7)))
-            {
-                g.DrawString(badgeText, font, brush, 48, 12);
-            }
+                g.DrawString(badgeText, font, brush, new RectangleF(pr.X + 18f, pr.Y, pillW - 34f, pr.Height), sfC);
+
+            // Small stop square on right edge of pill (matches macOS companion)
+            using (var sq = UiTheme.RoundedPath(new RectangleF(pr.Right - 14f, pr.Y + 9f, 6f, 6f), 1.5f))
+            using (var sbr = new SolidBrush(Color.FromArgb(0xF3, 0xF4, 0xF7)))
+                g.FillPath(sbr, sq);
         }
 
         public static GraphicsPath DropShapePath(RectangleF b)
@@ -832,50 +849,65 @@ namespace FreefallGui
         private LocalVoiceWorker voiceWorker;
         private readonly List<string> recentTasks = new List<string>();
 
-        // UI Controls
+        // UI Controls (macOS Freefall PopoverView parity)
         private Panel headerPanel;
+        private PictureBox dropMarkBox;
         private Label lblTitle;
         private Label lblStatusDot;
         private Label lblStatusText;
-        private Button btnPin;
+        private Button btnTheme;
+        private Button btnGear;
         private Button btnCollapse;
         private Button btnClose;
 
         private Panel bodyPanel;
         private Label lblProvider;
+        private AskInputBar askBar;
         private TextBox txtAsk;
-        private Button btnMic;
-        private Button btnSend;
-        private Button btnStop;
+        private StopCapsuleButton btnStop;
+        private ModeSegmentsControl modeSegments;
+        private Label lblModeNote;
 
-        private Button btnModeDry;
-        private Button btnModeGuide;
-        private Button btnModeBg;
-        private Button btnModeDrive;
-
-        private Panel answerCard;
+        private RoundedCardPanel answerCard;
         private Label lblAnswerTitle;
+        private Button btnCopyAnswer;
         private Label lblAnswerBody;
 
-        private Panel stepCard;
+        private RoundedCardPanel stepCard;
         private Label lblStepTitle;
+        private Label lblTaskName;
+        private Label lblElapsed;
+        private StepTimelinePanel stepTimeline;
         private Label lblStepBody;
 
+        private Label lblRecent;
         private ListBox lstRecent;
+        private Panel footerPanel;
+        private Button btnVoiceMgr;
+        private Button btnDiagBtn;
         private Button btnToggleLog;
+        private Button btnPin;
         private Button btnSettings;
         private RichTextBox logBox;
         private Panel logPanel;
+        private bool previewMode;
+        private bool sendEnabled = true;
 
-        public CompanionForm()
+        public CompanionForm() : this(false) { }
+
+        public CompanionForm(bool isPreview)
         {
-            SettingsStore.Load();
+            previewMode = isPreview;
+            if (!isPreview)
+                SettingsStore.Load();
+            UiTheme.ApplyMode(SettingsStore.ThemeMode);
             baseDir = AppDomain.CurrentDomain.BaseDirectory;
             clientExe = Path.Combine(baseDir, "bin", "freefall-windows.exe");
             brainPython = Path.Combine(baseDir, "brain", "python", "python.exe");
             cursorBadge = new CursorBadgeForm();
             annotationOverlay = new AnnotationOverlayForm();
-            voiceWorker = new LocalVoiceWorker(brainPython, Path.Combine(baseDir, "local_voice_setup.py"));
+            if (!isPreview)
+                voiceWorker = new LocalVoiceWorker(brainPython, Path.Combine(baseDir, "local_voice_setup.py"));
             continuousTimer = new System.Windows.Forms.Timer { Interval = 650 };
             continuousTimer.Tick += (s, e) =>
             {
@@ -884,26 +916,34 @@ namespace FreefallGui
                     ToggleVoice();
             };
 
-            try
+            if (!isPreview)
             {
-                synthesizer = new SpeechSynthesizer();
-                synthesizer.SpeakStarted += (s, e) => { isSpeaking = true; };
-                synthesizer.SpeakCompleted += (s, e) =>
+                try
                 {
-                    isSpeaking = false;
-                    if (SettingsStore.ContinuousVoice && !isClosing && !e.Cancelled)
-                        BeginInvoke(new Action(() => { continuousTimer.Stop(); continuousTimer.Start(); }));
-                };
+                    synthesizer = new SpeechSynthesizer();
+                    synthesizer.SpeakStarted += (s, e) => { isSpeaking = true; };
+                    synthesizer.SpeakCompleted += (s, e) =>
+                    {
+                        isSpeaking = false;
+                        if (SettingsStore.ContinuousVoice && !isClosing && !e.Cancelled)
+                            BeginInvoke(new Action(() => { continuousTimer.Stop(); continuousTimer.Start(); }));
+                    };
+                }
+                catch { synthesizer = null; }
             }
-            catch { synthesizer = null; }
 
             BuildUI();
-            InitTray();
+            if (!isPreview)
+                InitTray();
+            ApplyTheme();
             ApplyModeButtons();
             PlaceNearTopRight();
 
-            Shown += OnShown;
-            FormClosing += OnFormClosing;
+            if (!isPreview)
+            {
+                Shown += OnShown;
+                FormClosing += OnFormClosing;
+            }
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -991,257 +1031,274 @@ namespace FreefallGui
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
             Width = 360; // Exact macOS PopoverView width (360)
-            Height = 520;
-            BackColor = BgRoot;
-            ForeColor = TextPrimary;
-            Font = new Font("Segoe UI", 9.0f, FontStyle.Regular);
+            Height = 528;
+            BackColor = UiTheme.Surface;
+            ForeColor = UiTheme.Ink;
+            Font = UiTheme.BodyFont;
             TopMost = SettingsStore.AlwaysOnTop;
             ShowInTaskbar = true;
+            DoubleBuffered = true;
+            UiTheme.ApplyWindowRoundRegion(this, 14);
 
-            // Header
+            // Header (48px)
             headerPanel = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = 50,
-                BackColor = BgCard
+                Height = 48,
+                BackColor = UiTheme.Surface
             };
             EnableDrag(headerPanel);
 
-            var dropMark = new PictureBox
+            dropMarkBox = new PictureBox
             {
-                Location = new Point(14, 16),
+                Location = new Point(14, 15),
                 Size = new Size(18, 18),
-                BackColor = BgCard
+                BackColor = UiTheme.Surface
             };
-            dropMark.Paint += (s, e) =>
+            dropMarkBox.Paint += (s, e) =>
             {
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                var r = new RectangleF(1, 1, 15, 15);
-                using (var p = CursorBadgeForm.DropShapePath(r))
-                using (var g = new LinearGradientBrush(r, Color.FromArgb(0xFF, 0x9C, 0x73), Color.FromArgb(0xF0, 0x58, 0x2B), 45f))
-                using (var st = new Pen(Color.FromArgb(230, 255, 255, 255), 1.0f))
-                {
-                    e.Graphics.FillPath(g, p);
-                    e.Graphics.DrawPath(st, p);
-                }
+                DropPainter.DrawDrop(e.Graphics, new RectangleF(1, 1, 16, 16), DropBuddyState.Idle, 0f, true);
             };
-            EnableDrag(dropMark);
+            EnableDrag(dropMarkBox);
 
             lblTitle = new Label
             {
                 Text = "Freefall",
-                Font = new Font("Segoe UI", 11.5f, FontStyle.Bold),
-                ForeColor = TextPrimary,
+                Font = UiTheme.HeadlineFont,
+                ForeColor = UiTheme.Ink,
                 AutoSize = true,
-                Location = new Point(36, 14)
+                Location = new Point(38, 15)
             };
             EnableDrag(lblTitle);
 
             lblStatusDot = new Label
             {
                 Text = "●",
-                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
-                ForeColor = AccentAmber,
+                Font = new Font("Segoe UI", 8.0f, FontStyle.Bold),
+                ForeColor = UiTheme.Hold,
                 AutoSize = true,
-                Location = new Point(112, 17)
+                Location = new Point(158, 17)
             };
             EnableDrag(lblStatusDot);
 
             lblStatusText = new Label
             {
                 Text = "Starting...",
-                Font = new Font("Segoe UI", 8.25f, FontStyle.Regular),
-                ForeColor = TextMuted,
+                Font = UiTheme.CaptionFont,
+                ForeColor = UiTheme.Ink2,
                 AutoSize = false,
-                Size = new Size(125, 18),
-                Location = new Point(127, 17)
+                TextAlign = ContentAlignment.MiddleLeft,
+                Size = new Size(106, 18),
+                Location = new Point(172, 16)
             };
             EnableDrag(lblStatusText);
 
-            btnPin = MakeHeaderButton("Pin", 256, 38);
-            btnPin.ForeColor = TopMost ? AccentBlue : TextMuted;
-            btnPin.Click += (s, e) =>
+            btnTheme = MakeHeaderButton(UiTheme.IsDark ? "☀" : "☾", 274, 24);
+            btnTheme.Click += (s, e) =>
             {
-                TopMost = !TopMost;
-                SettingsStore.AlwaysOnTop = TopMost;
-                SettingsStore.Save();
-                btnPin.ForeColor = TopMost ? AccentBlue : TextMuted;
+                SettingsStore.ThemeMode = UiTheme.IsDark ? "light" : "dark";
+                if (!previewMode) SettingsStore.Save();
+                UiTheme.ApplyMode(SettingsStore.ThemeMode);
+                ApplyTheme();
             };
 
-            btnCollapse = MakeHeaderButton("–", 296, 28);
+            btnGear = MakeHeaderButton("⚙", 298, 24);
+            btnGear.Click += (s, e) => OpenSettings();
+
+            btnCollapse = MakeHeaderButton("–", 322, 18);
             btnCollapse.Click += (s, e) => ToggleCollapse();
 
-            btnClose = MakeHeaderButton("×", 326, 28);
+            btnClose = MakeHeaderButton("×", 340, 18);
             btnClose.Click += (s, e) => Close();
 
-            headerPanel.Controls.AddRange(new Control[] { dropMark, lblTitle, lblStatusDot, lblStatusText, btnPin, btnCollapse, btnClose });
+            headerPanel.Controls.AddRange(new Control[] { dropMarkBox, lblTitle, lblStatusDot, lblStatusText, btnTheme, btnGear, btnCollapse, btnClose });
 
             // Main body
             bodyPanel = new Panel
             {
                 Dock = DockStyle.Fill,
-                BackColor = BgRoot,
-                Padding = new Padding(12, 10, 12, 10)
+                BackColor = UiTheme.Surface
+            };
+            bodyPanel.Paint += (s, e) =>
+            {
+                using (var pen = new Pen(UiTheme.Hairline, 1f))
+                {
+                    e.Graphics.DrawLine(pen, 0, 118, bodyPanel.Width, 118);
+                    e.Graphics.DrawLine(pen, 0, bodyPanel.Height - 1, bodyPanel.Width, bodyPanel.Height - 1);
+                }
+            };
+
+            // Ask field (exact macOS 42px rounded sunken bar with circular mic + live waveform + ^Space keycap)
+            askBar = new AskInputBar
+            {
+                Location = new Point(14, 4),
+                Size = new Size(332, 42)
+            };
+            txtAsk = askBar.Input;
+            askBar.MicClicked += () => ToggleVoice();
+            askBar.SubmitRequested += () =>
+            {
+                if (sendEnabled && !string.IsNullOrWhiteSpace(txtAsk.Text))
+                    RunTask(txtAsk.Text.Trim());
             };
 
             lblProvider = new Label
             {
                 Text = SettingsStore.Provider,
-                Font = new Font("Segoe UI", 7.75f, FontStyle.Regular),
-                ForeColor = TextMuted,
-                Location = new Point(14, 8),
-                Size = new Size(332, 16)
+                Font = UiTheme.CaptionFont,
+                ForeColor = UiTheme.Ink3,
+                Location = new Point(16, 48),
+                Size = new Size(328, 16)
             };
 
-            // Ask row: TextBox + Mic + Send (macOS 360px layout, 14px padding)
-            txtAsk = new TextBox
+            // Segmented mode selector (exact macOS ModeSegments)
+            modeSegments = new ModeSegmentsControl
             {
-                Location = new Point(14, 28),
-                Size = new Size(224, 28),
-                BackColor = BgInput,
-                ForeColor = TextPrimary,
-                BorderStyle = BorderStyle.FixedSingle,
-                Font = new Font("Segoe UI", 9.5f, FontStyle.Regular)
+                Location = new Point(14, 67),
+                Size = new Size(332, 30)
             };
-            txtAsk.KeyDown += (s, e) =>
+            modeSegments.ModeSelected += (idx) =>
             {
-                if (e.KeyCode == Keys.Enter && !e.Shift)
-                {
-                    e.SuppressKeyPress = true;
-                    RunTask(txtAsk.Text.Trim());
-                }
+                if (idx == 0) SelectMode(AgentMode.DryRun);
+                else if (idx == 1) SelectMode(AgentMode.Background);
+                else if (idx == 2) SelectMode(AgentMode.Drive);
+                else SelectMode(AgentMode.Guide);
             };
 
-            btnMic = new Button
+            lblModeNote = new Label
             {
-                Text = "Mic",
-                Location = new Point(244, 27),
-                Size = new Size(46, 27),
-                FlatStyle = FlatStyle.Flat,
-                BackColor = BgInput,
-                ForeColor = AccentBlue,
-                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
-                Cursor = Cursors.Hand
+                Text = "Shows what it would do. Nothing is clicked.",
+                Font = UiTheme.CaptionFont,
+                ForeColor = UiTheme.Ink2,
+                Location = new Point(16, 100),
+                Size = new Size(328, 16)
             };
-            btnMic.FlatAppearance.BorderColor = AccentBlue;
-            btnMic.Click += (s, e) => ToggleVoice();
 
-            btnSend = new Button
+            // Now card (task title, elapsed timer, capsule ■ Stop, connected step timeline)
+            lblStepTitle = new Label
             {
-                Text = "Go",
-                Location = new Point(296, 27),
-                Size = new Size(50, 27),
-                FlatStyle = FlatStyle.Flat,
-                BackColor = AccentBlue,
-                ForeColor = Color.White,
-                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
-                Cursor = Cursors.Hand,
-                Enabled = false
+                Text = "Now",
+                Font = UiTheme.CaptionFont,
+                ForeColor = UiTheme.Ink3,
+                Location = new Point(14, 126),
+                AutoSize = true
             };
-            btnSend.FlatAppearance.BorderSize = 0;
-            btnSend.Click += (s, e) => RunTask(txtAsk.Text.Trim());
-
-            btnStop = new Button
+            stepCard = new RoundedCardPanel
             {
-                Text = "Stop (Esc ×2)",
-                Location = new Point(14, 62),
-                Size = new Size(332, 26),
-                FlatStyle = FlatStyle.Flat,
-                BackColor = Color.FromArgb(65, 28, 32),
-                ForeColor = Color.FromArgb(255, 130, 150),
-                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
-                Cursor = Cursors.Hand,
+                Location = new Point(14, 144),
+                Size = new Size(332, 124),
+                CornerRadius = 10,
+                UseSunken = true,
+                DrawBorder = true
+            };
+            lblTaskName = new Label
+            {
+                Text = "Ready for your request",
+                Font = UiTheme.HeadlineFont,
+                ForeColor = UiTheme.Ink,
+                Location = new Point(12, 10),
+                Size = new Size(204, 20)
+            };
+            lblElapsed = new Label
+            {
+                Text = "0:00",
+                Font = UiTheme.MonoFont,
+                ForeColor = UiTheme.Ink2,
+                TextAlign = ContentAlignment.MiddleRight,
+                Location = new Point(214, 10),
+                Size = new Size(40, 20)
+            };
+            btnStop = new StopCapsuleButton
+            {
+                Location = new Point(258, 8),
+                Size = new Size(64, 24),
+                Text = "Stop",
                 Visible = false
             };
-            btnStop.FlatAppearance.BorderColor = AccentRed;
             btnStop.Click += (s, e) => StopEverything();
 
-            // Exact macOS ModeSegments order: Dry-run | Background | Drive | Guide
-            btnModeDry = MakeModeButton("Dry-run", 14, 92, 74, () => SelectMode(AgentMode.DryRun));
-            btnModeBg = MakeModeButton("Background", 92, 92, 98, () => SelectMode(AgentMode.Background));
-            btnModeDrive = MakeModeButton("Drive", 194, 92, 74, () => SelectMode(AgentMode.Drive));
-            btnModeGuide = MakeModeButton("Guide", 272, 92, 74, () => SelectMode(AgentMode.Guide));
+            stepTimeline = new StepTimelinePanel
+            {
+                Location = new Point(10, 36),
+                Size = new Size(312, 76),
+                Visible = false
+            };
+
+            lblStepBody = new Label
+            {
+                Text = "Waiting for brain...",
+                Font = UiTheme.CalloutFont,
+                ForeColor = UiTheme.Ink2,
+                Location = new Point(12, 36),
+                Size = new Size(308, 72)
+            };
+            stepCard.Controls.AddRange(new Control[] { lblTaskName, lblElapsed, btnStop, stepTimeline, lblStepBody });
 
             // Answer card
-            answerCard = new Panel
-            {
-                Location = new Point(14, 128),
-                Size = new Size(332, 94),
-                BackColor = BgCard
-            };
             lblAnswerTitle = new Label
             {
                 Text = "Answer",
-                Font = new Font("Segoe UI", 8f, FontStyle.Bold),
-                ForeColor = TextMuted,
-                Location = new Point(10, 7),
+                Font = UiTheme.CaptionFont,
+                ForeColor = UiTheme.Ink3,
+                Location = new Point(14, 276),
                 AutoSize = true
             };
-            var btnCopyAnswer = new Button
+            answerCard = new RoundedCardPanel
+            {
+                Location = new Point(14, 294),
+                Size = new Size(332, 74),
+                CornerRadius = 10,
+                UseSunken = true,
+                DrawBorder = true
+            };
+            btnCopyAnswer = new Button
             {
                 Text = "Copy",
-                Location = new Point(276, 4),
-                Size = new Size(46, 20),
+                Location = new Point(296, 271),
+                Size = new Size(50, 20),
+                Padding = Padding.Empty,
                 FlatStyle = FlatStyle.Flat,
-                BackColor = BgCard,
-                ForeColor = TextMuted,
-                Font = new Font("Segoe UI", 7.5f, FontStyle.Regular),
+                ForeColor = UiTheme.Ink2,
+                BackColor = UiTheme.Surface,
+                Font = UiTheme.CaptionFont,
+                TextAlign = ContentAlignment.MiddleRight,
                 Cursor = Cursors.Hand
+            };
+            btnCopyAnswer.Paint += (s, e) =>
+            {
+                e.Graphics.Clear(UiTheme.Surface);
+                TextRenderer.DrawText(e.Graphics, btnCopyAnswer.Text, btnCopyAnswer.Font,
+                    new Rectangle(0, 0, btnCopyAnswer.Width, btnCopyAnswer.Height), btnCopyAnswer.ForeColor,
+                    TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
             };
             btnCopyAnswer.FlatAppearance.BorderSize = 0;
             btnCopyAnswer.Click += (s, e) => { try { Clipboard.SetText(lblAnswerBody.Text); } catch { } };
             lblAnswerBody = new Label
             {
-                Text = "Type a request or click Mic to talk. Pick Drive mode for real mouse & keyboard control.",
-                Font = new Font("Segoe UI", 8.8f, FontStyle.Regular),
-                ForeColor = TextPrimary,
-                Location = new Point(10, 26),
-                Size = new Size(312, 60)
+                Text = "Ask anything by voice or text. Pick Drive mode for real mouse & keyboard control.",
+                Font = UiTheme.CalloutFont,
+                ForeColor = UiTheme.Ink,
+                Location = new Point(12, 12),
+                Size = new Size(308, 52)
             };
-            answerCard.Controls.AddRange(new Control[] { lblAnswerTitle, btnCopyAnswer, lblAnswerBody });
-
-            // Current step card ("Now")
-            stepCard = new Panel
-            {
-                Location = new Point(14, 230),
-                Size = new Size(332, 68),
-                BackColor = BgCard
-            };
-            lblStepTitle = new Label
-            {
-                Text = "Now",
-                Font = new Font("Segoe UI", 8f, FontStyle.Bold),
-                ForeColor = TextMuted,
-                Location = new Point(10, 7),
-                AutoSize = true
-            };
-            lblStepBody = new Label
-            {
-                Text = "Waiting for brain...",
-                Font = new Font("Consolas", 8.0f, FontStyle.Regular),
-                ForeColor = TextMuted,
-                Location = new Point(10, 26),
-                Size = new Size(312, 36)
-            };
-            stepCard.Controls.AddRange(new Control[] { lblStepTitle, lblStepBody });
+            answerCard.Controls.Add(lblAnswerBody);
 
             // Recent tasks
-            var lblRecent = new Label
+            lblRecent = new Label
             {
                 Text = "Recent",
-                Font = new Font("Segoe UI", 8f, FontStyle.Bold),
-                ForeColor = TextMuted,
-                Location = new Point(14, 306),
+                Font = UiTheme.CaptionFont,
+                ForeColor = UiTheme.Ink3,
+                Location = new Point(14, 376),
                 AutoSize = true
             };
             lstRecent = new ListBox
             {
-                Location = new Point(14, 326),
-                Size = new Size(332, 92),
-                BackColor = BgCard,
-                ForeColor = TextPrimary,
+                Location = new Point(14, 394),
+                Size = new Size(332, 46),
                 BorderStyle = BorderStyle.None,
-                Font = new Font("Segoe UI", 8.5f, FontStyle.Regular)
+                Font = UiTheme.CalloutFont
             };
             lstRecent.DoubleClick += (s, e) =>
             {
@@ -1252,32 +1309,30 @@ namespace FreefallGui
                 }
             };
 
-            // Footer controls
-            btnSettings = new Button
+            // Minimal macOS-style footer
+            footerPanel = new Panel
             {
-                Text = "Settings / API Key",
-                Location = new Point(14, 428),
-                Size = new Size(156, 30),
-                FlatStyle = FlatStyle.Flat,
-                BackColor = BgInput,
-                ForeColor = TextPrimary,
-                Cursor = Cursors.Hand
+                Dock = DockStyle.Bottom,
+                Height = 36,
+                BackColor = UiTheme.Surface
             };
-            btnSettings.FlatAppearance.BorderColor = BorderSubtle;
-            btnSettings.Click += (s, e) => OpenSettings();
-
-            btnToggleLog = new Button
+            footerPanel.Paint += (s, e) =>
             {
-                Text = "Show Brain Log",
-                Location = new Point(206, 428),
-                Size = new Size(140, 30),
-                FlatStyle = FlatStyle.Flat,
-                BackColor = BgInput,
-                ForeColor = TextMuted,
-                Cursor = Cursors.Hand
+                using (var pen = new Pen(UiTheme.Hairline, 1f))
+                    e.Graphics.DrawLine(pen, 0, 0, footerPanel.Width, 0);
             };
-            btnToggleLog.FlatAppearance.BorderColor = BorderSubtle;
-            btnToggleLog.Click += (s, e) => ToggleLog();
+            btnSettings = MakeFooterLink("Settings", 14, 66, () => OpenSettings());
+            btnVoiceMgr = MakeFooterLink("Voice", 80, 50, () => { using (var vm = new VoiceManagerDialog()) vm.ShowDialog(this); });
+            btnDiagBtn = MakeFooterLink("Diagnostics", 130, 88, () => { using (var d = new DiagnosticDialog()) d.ShowDialog(this); });
+            btnToggleLog = MakeFooterLink("Log", 254, 46, () => ToggleLog());
+            btnPin = MakeFooterLink("Pin", 304, 44, () =>
+            {
+                TopMost = !TopMost;
+                SettingsStore.AlwaysOnTop = TopMost;
+                if (!previewMode) SettingsStore.Save();
+                btnPin.ForeColor = TopMost ? UiTheme.Canopy : UiTheme.Ink2;
+            });
+            footerPanel.Controls.AddRange(new Control[] { btnSettings, btnVoiceMgr, btnDiagBtn, btnToggleLog, btnPin });
 
             // Collapsible log drawer
             logPanel = new Panel
@@ -1291,22 +1346,22 @@ namespace FreefallGui
             {
                 Dock = DockStyle.Fill,
                 BackColor = Color.FromArgb(12, 14, 19),
-                ForeColor = TextMuted,
+                ForeColor = Color.FromArgb(0xA4, 0xA9, 0xB5),
                 BorderStyle = BorderStyle.None,
                 ReadOnly = true,
-                Font = new Font("Consolas", 8f, FontStyle.Regular)
+                Font = UiTheme.MonoFont
             };
             logPanel.Controls.Add(logBox);
 
             bodyPanel.Controls.AddRange(new Control[]
             {
-                lblProvider, txtAsk, btnMic, btnSend, btnStop,
-                btnModeDry, btnModeGuide, btnModeBg, btnModeDrive,
-                answerCard, stepCard, lblRecent, lstRecent,
-                btnSettings, btnToggleLog
+                askBar, lblProvider, modeSegments, lblModeNote,
+                lblStepTitle, stepCard, lblAnswerTitle, btnCopyAnswer, answerCard,
+                lblRecent, lstRecent
             });
 
             Controls.Add(bodyPanel);
+            Controls.Add(footerPanel);
             Controls.Add(logPanel);
             Controls.Add(headerPanel);
         }
@@ -1316,34 +1371,129 @@ namespace FreefallGui
             var b = new Button
             {
                 Text = text,
-                Location = new Point(x, 11),
-                Size = new Size(w, 28),
+                Location = new Point(x, 12),
+                Size = new Size(w, 24),
                 FlatStyle = FlatStyle.Flat,
-                BackColor = BgCard,
-                ForeColor = TextMuted,
-                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
+                BackColor = UiTheme.Surface,
+                ForeColor = UiTheme.Ink2,
+                Font = new Font("Segoe UI", 9.0f, FontStyle.Regular),
                 Cursor = Cursors.Hand
             };
             b.FlatAppearance.BorderSize = 0;
             return b;
         }
 
-        private Button MakeModeButton(string label, int x, int y, int w, Action onClick)
+        private Button MakeFooterLink(string text, int x, int w, Action onClick)
         {
             var b = new Button
             {
-                Text = label,
-                Location = new Point(x, y),
-                Size = new Size(w, 28),
+                Text = text,
+                Location = new Point(x, 6),
+                Size = new Size(w, 24),
                 FlatStyle = FlatStyle.Flat,
-                BackColor = BgCard,
-                ForeColor = TextMuted,
-                Font = new Font("Segoe UI", 8.25f, FontStyle.Bold),
+                BackColor = UiTheme.Surface,
+                ForeColor = UiTheme.Ink2,
+                Font = UiTheme.CalloutFont,
+                TextAlign = ContentAlignment.MiddleLeft,
                 Cursor = Cursors.Hand
             };
-            b.FlatAppearance.BorderColor = BorderSubtle;
+            b.Paint += (s, e) =>
+            {
+                var g = e.Graphics;
+                g.Clear(UiTheme.Surface);
+                TextRenderer.DrawText(g, b.Text, b.Font, new Rectangle(0, 0, b.Width, b.Height), b.ForeColor,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            };
+            b.FlatAppearance.BorderSize = 0;
             b.Click += (s, e) => onClick();
             return b;
+        }
+
+        private void ApplyTheme()
+        {
+            BackColor = UiTheme.Surface;
+            ForeColor = UiTheme.Ink;
+            headerPanel.BackColor = UiTheme.Surface;
+            dropMarkBox.BackColor = UiTheme.Surface;
+            dropMarkBox.Invalidate();
+            lblTitle.ForeColor = UiTheme.Ink;
+            lblStatusText.ForeColor = UiTheme.Ink2;
+            btnTheme.Text = UiTheme.IsDark ? "☀" : "☾";
+            btnTheme.BackColor = UiTheme.Surface;
+            btnTheme.ForeColor = UiTheme.Ink2;
+            btnGear.BackColor = UiTheme.Surface;
+            btnGear.ForeColor = UiTheme.Ink2;
+            btnCollapse.BackColor = UiTheme.Surface;
+            btnCollapse.ForeColor = UiTheme.Ink2;
+            btnClose.BackColor = UiTheme.Surface;
+            btnClose.ForeColor = UiTheme.Ink2;
+
+            bodyPanel.BackColor = UiTheme.Surface;
+            bodyPanel.Invalidate();
+            askBar.ApplyTheme();
+            lblProvider.ForeColor = UiTheme.Ink3;
+            modeSegments.Invalidate();
+            lblModeNote.ForeColor = UiTheme.Ink2;
+
+            lblStepTitle.ForeColor = UiTheme.Ink3;
+            stepCard.Invalidate();
+            lblTaskName.BackColor = UiTheme.SurfaceSunken;
+            lblTaskName.ForeColor = UiTheme.Ink;
+            lblElapsed.BackColor = UiTheme.SurfaceSunken;
+            lblElapsed.ForeColor = UiTheme.Ink2;
+            btnStop.Invalidate();
+            stepTimeline.BackColor = UiTheme.SurfaceSunken;
+            stepTimeline.Invalidate();
+            lblStepBody.BackColor = UiTheme.SurfaceSunken;
+            lblStepBody.ForeColor = UiTheme.Ink2;
+
+            lblAnswerTitle.ForeColor = UiTheme.Ink3;
+            answerCard.Invalidate();
+            btnCopyAnswer.BackColor = UiTheme.Surface;
+            btnCopyAnswer.ForeColor = UiTheme.Ink2;
+            lblAnswerBody.BackColor = UiTheme.SurfaceSunken;
+            lblAnswerBody.ForeColor = UiTheme.Ink;
+
+            lblRecent.ForeColor = UiTheme.Ink3;
+            lstRecent.BackColor = UiTheme.Surface;
+            lstRecent.ForeColor = UiTheme.Ink;
+
+            footerPanel.BackColor = UiTheme.Surface;
+            footerPanel.Invalidate();
+            btnSettings.BackColor = UiTheme.Surface;
+            btnSettings.ForeColor = UiTheme.Ink2;
+            btnVoiceMgr.BackColor = UiTheme.Surface;
+            btnVoiceMgr.ForeColor = UiTheme.Ink2;
+            btnDiagBtn.BackColor = UiTheme.Surface;
+            btnDiagBtn.ForeColor = UiTheme.Ink2;
+            btnToggleLog.BackColor = UiTheme.Surface;
+            btnToggleLog.ForeColor = UiTheme.Ink2;
+            btnPin.BackColor = UiTheme.Surface;
+            btnPin.ForeColor = TopMost ? UiTheme.Canopy : UiTheme.Ink2;
+        }
+
+        public void ApplySamplePreviewState()
+        {
+            currentMode = AgentMode.Background;
+            ApplyModeButtons();
+            lblStatusDot.ForeColor = UiTheme.Hold;
+            lblStatusText.Text = "Waiting for you";
+            lblTaskName.Text = "Search for Jev";
+            lblElapsed.Text = "0:07";
+            btnStop.Visible = true;
+            lblStepBody.Visible = false;
+            stepTimeline.Visible = true;
+            stepTimeline.SetSteps(new List<StepRowItem>
+            {
+                new StepRowItem { Status = "done", Label = "Heard \"search for Jev\"", Timing = "0.9 s" },
+                new StepRowItem { Status = "done", Label = "Clicked the search field", Timing = "1.1 s" },
+                new StepRowItem { Status = "waiting", Label = "Press Search", Timing = "in 3 s" }
+            });
+            lblAnswerBody.Text = "Found Jev in Directory. Waiting for your confirmation before pressing Search.";
+            askBar.ShowPlaceholderForShot();
+            lstRecent.Items.Clear();
+            lstRecent.Items.Add("Open Notepad and write meeting notes   1.4 s");
+            lstRecent.Items.Add("Summarize what is on my screen         2.1 s");
         }
 
         private void SelectMode(AgentMode mode)
@@ -1382,26 +1532,25 @@ namespace FreefallGui
 
         private void ApplyModeButtons()
         {
-            StyleModeBtn(btnModeDry, currentMode == AgentMode.DryRun, AccentBlue);
-            StyleModeBtn(btnModeGuide, currentMode == AgentMode.Guide, AccentPurple);
-            StyleModeBtn(btnModeBg, currentMode == AgentMode.Background, AccentGreen);
-            StyleModeBtn(btnModeDrive, currentMode == AgentMode.Drive, AccentAmber);
-        }
-
-        private static void StyleModeBtn(Button b, bool active, Color activeColor)
-        {
-            b.BackColor = active ? Color.FromArgb(45, activeColor) : BgCard;
-            b.ForeColor = active ? Color.White : TextMuted;
-            b.FlatAppearance.BorderColor = active ? activeColor : BorderSubtle;
+            int idx = currentMode == AgentMode.DryRun ? 0 :
+                      currentMode == AgentMode.Background ? 1 :
+                      currentMode == AgentMode.Drive ? 2 : 3;
+            modeSegments.SelectedIndex = idx;
+            lblModeNote.Text = currentMode == AgentMode.DryRun ? "Shows what it would do. Nothing is clicked." :
+                               currentMode == AgentMode.Background ? "Works inside the target app. Your pointer stays put." :
+                               currentMode == AgentMode.Drive ? "Uses your real mouse and keyboard. Move to take over." :
+                               "Explains, points and draws. You do the clicking.";
         }
 
         private void ToggleCollapse()
         {
             collapsed = !collapsed;
             bodyPanel.Visible = !collapsed;
+            footerPanel.Visible = !collapsed;
             logPanel.Visible = !collapsed && detailsVisible;
             btnCollapse.Text = collapsed ? "+" : "–";
-            Height = collapsed ? 50 : (detailsVisible ? 690 : 520);
+            Height = collapsed ? 48 : (detailsVisible ? 698 : 528);
+            UiTheme.ApplyWindowRoundRegion(this, 14);
         }
 
         private void ToggleLog()
@@ -1409,8 +1558,12 @@ namespace FreefallGui
             detailsVisible = !detailsVisible;
             logPanel.Visible = detailsVisible && !collapsed;
             logPanel.Height = detailsVisible ? 170 : 0;
-            btnToggleLog.Text = detailsVisible ? "Hide Brain Log" : "Show Brain Log";
-            if (!collapsed) Height = detailsVisible ? 690 : 520;
+            btnToggleLog.Text = detailsVisible ? "Hide Log" : "Log";
+            if (!collapsed)
+            {
+                Height = detailsVisible ? 698 : 528;
+                UiTheme.ApplyWindowRoundRegion(this, 14);
+            }
         }
 
         private void OnShown(object sender, EventArgs e)
@@ -1450,46 +1603,48 @@ namespace FreefallGui
             switch (state)
             {
                 case CompanionState.Starting:
-                    lblStatusDot.ForeColor = AccentAmber;
-                    btnSend.Enabled = false;
+                    lblStatusDot.ForeColor = UiTheme.Hold;
+                    sendEnabled = false;
                     btnStop.Visible = false;
+                    askBar.SetListening(false);
                     cursorBadge.HideBadge();
                     break;
                 case CompanionState.Ready:
-                    lblStatusDot.ForeColor = AccentGreen;
-                    btnSend.Enabled = clientProcess == null;
+                    lblStatusDot.ForeColor = UiTheme.Landed;
+                    sendEnabled = clientProcess == null;
                     btnStop.Visible = false;
-                    btnMic.Text = "Mic";
-                    btnMic.BackColor = BgInput;
+                    askBar.SetListening(false);
                     cursorBadge.HideBadge();
                     break;
                 case CompanionState.Listening:
-                    lblStatusDot.ForeColor = AccentPurple;
-                    btnMic.Text = "Stop";
-                    btnMic.BackColor = AccentPurple;
-                    btnStop.Text = "Stop listening";
+                    lblStatusDot.ForeColor = UiTheme.Canopy;
+                    btnStop.Text = "Stop";
                     btnStop.Visible = true;
-                    cursorBadge.ShowState("Listening...", AccentPurple);
+                    askBar.SetListening(true);
+                    cursorBadge.ShowState("Listening", UiTheme.Canopy);
                     break;
                 case CompanionState.Thinking:
-                    lblStatusDot.ForeColor = AccentBlue;
-                    btnSend.Enabled = false;
-                    btnStop.Text = "Stop task";
+                    lblStatusDot.ForeColor = UiTheme.Sky;
+                    sendEnabled = false;
+                    btnStop.Text = "Stop";
                     btnStop.Visible = true;
-                    cursorBadge.ShowState("Thinking...", AccentBlue);
+                    askBar.SetListening(false);
+                    cursorBadge.ShowState("Thinking", UiTheme.Canopy);
                     break;
                 case CompanionState.Acting:
-                    lblStatusDot.ForeColor = AccentAmber;
-                    btnSend.Enabled = false;
-                    btnStop.Text = "Stop (Esc x2)";
+                    lblStatusDot.ForeColor = UiTheme.Hold;
+                    sendEnabled = false;
+                    btnStop.Text = "Stop";
                     btnStop.Visible = true;
-                    cursorBadge.ShowState("Freefall acting", AccentAmber);
+                    askBar.SetListening(false);
+                    cursorBadge.ShowState("Working", UiTheme.Canopy);
                     break;
                 case CompanionState.Error:
-                    lblStatusDot.ForeColor = AccentRed;
-                    btnSend.Enabled = brainProcess != null && !brainProcess.HasExited;
+                    lblStatusDot.ForeColor = UiTheme.Cutaway;
+                    sendEnabled = brainProcess != null && !brainProcess.HasExited;
                     btnStop.Visible = false;
-                    cursorBadge.HideBadge();
+                    askBar.SetListening(false);
+                    cursorBadge.ShowState("Error", UiTheme.Cutaway);
                     break;
             }
         }
@@ -2859,143 +3014,260 @@ namespace FreefallGui
 
     public class OnboardingDialog : Form
     {
-        private int step = 0;
+        private int step = 3; // Opens cleanly at step 4 of 6 preview or 0 on real launch
+        private readonly Panel heroPanel;
+        private readonly Panel progressPanel;
+        private readonly Label lblStepMeta;
         private readonly Label lblTitle;
         private readonly Label lblBody;
+        private readonly ComboBox cmbProvider;
         private readonly TextBox txtKey;
+        private readonly Label lblSubNote;
         private readonly CheckBox chkStart;
         private readonly Button btnBack;
         private readonly Button btnNext;
         private readonly Button btnAction;
 
-        public OnboardingDialog()
+        public OnboardingDialog() : this(0) { }
+
+        public OnboardingDialog(int initialStep)
         {
-            Text = "Freefall Setup Wizard";
-            Size = new Size(460, 310);
-            FormBorderStyle = FormBorderStyle.FixedDialog;
-            MaximizeBox = false;
-            MinimizeBox = false;
+            step = Math.Max(0, Math.Min(5, initialStep));
+            Text = "Freefall Setup";
+            Size = new Size(460, 400);
+            FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterParent;
-            BackColor = Color.FromArgb(0x1D, 0x1F, 0x26);
-            ForeColor = Color.FromArgb(0xF3, 0xF4, 0xF7);
+            BackColor = Color.White;
+            ForeColor = Color.FromArgb(0x15, 0x17, 0x1C);
             Font = new Font("Segoe UI", 9.25f, FontStyle.Regular);
+            DoubleBuffered = true;
+            UiTheme.ApplyWindowRoundRegion(this, 16);
+
+            // Altitude sky-to-peach hero matching assets/freefall-app-onboarding-light.png
+            heroPanel = new Panel { Dock = DockStyle.Top, Height = 152 };
+            heroPanel.Paint += (s, e) =>
+            {
+                var g = e.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+                UiTheme.PaintAltitudeGradient(g, new Rectangle(0, 0, heroPanel.Width, heroPanel.Height));
+
+                // Floating provider pills
+                DrawChip(g, "Local", 198, 12, 64);
+                DrawChip(g, "OpenRouter", 62, 42, 92);
+                DrawChip(g, "Anthropic", 242, 42, 82);
+                DrawChip(g, "OpenAI", 150, 74, 68);
+                DrawChip(g, "Gemini", 330, 74, 68);
+
+                // Large tilted Drop mark
+                DropPainter.DrawDrop(g, new RectangleF(heroPanel.Width / 2f - 22f, 98f, 44f, 44f), DropBuddyState.Idle, 0f, true);
+            };
+
+            // 6-dash segmented progress bar
+            progressPanel = new Panel { Location = new Point(26, 174), Size = new Size(124, 8), BackColor = Color.White };
+            progressPanel.Paint += (s, e) =>
+            {
+                var g = e.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(Color.White);
+                for (int i = 0; i < 6; i++)
+                {
+                    Color c = (i == step) ? Color.FromArgb(0xFF, 0x62, 0x33) :
+                              (i < step) ? Color.FromArgb(0xFF, 0xA8, 0x8A) :
+                              Color.FromArgb(0xE2, 0xE5, 0xEB);
+                    using (var p = UiTheme.RoundedPath(new RectangleF(i * 20f, 1f, 14f, 3.5f), 1.8f))
+                    using (var br = new SolidBrush(c))
+                        g.FillPath(br, p);
+                }
+            };
+
+            lblStepMeta = new Label
+            {
+                Location = new Point(152, 168),
+                Size = new Size(120, 18),
+                Font = new Font("Segoe UI", 8.25f),
+                ForeColor = Color.FromArgb(0x8C, 0x91, 0x9C)
+            };
 
             lblTitle = new Label
             {
-                Location = new Point(22, 18),
-                Size = new Size(400, 28),
-                Font = new Font("Segoe UI", 13f, FontStyle.Bold),
-                ForeColor = Color.FromArgb(0xFF, 0x72, 0x46)
+                Location = new Point(26, 194),
+                Size = new Size(408, 34),
+                Font = new Font("Segoe UI", 18f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(0x15, 0x17, 0x1C)
             };
+
             lblBody = new Label
             {
-                Location = new Point(22, 54),
-                Size = new Size(400, 96),
-                ForeColor = Color.FromArgb(0xE2, 0xE8, 0xF0)
+                Location = new Point(26, 232),
+                Size = new Size(408, 44),
+                Font = new Font("Segoe UI", 9.5f),
+                ForeColor = Color.FromArgb(0x5A, 0x60, 0x6C)
             };
+
+            cmbProvider = new ComboBox
+            {
+                Location = new Point(26, 282),
+                Size = new Size(126, 28),
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                Font = new Font("Segoe UI", 9.25f),
+                Visible = false
+            };
+            cmbProvider.Items.AddRange(new object[] { "Gemini", "OpenRouter", "OpenAI", "Anthropic" });
+            cmbProvider.SelectedIndex = 0;
+
             txtKey = new TextBox
             {
-                Location = new Point(22, 158),
-                Size = new Size(400, 26),
-                BackColor = Color.FromArgb(0x15, 0x17, 0x1C),
-                ForeColor = Color.White,
+                Location = new Point(160, 284),
+                Size = new Size(274, 24),
+                BackColor = Color.FromArgb(0xF7, 0xF8, 0xFA),
+                ForeColor = Color.FromArgb(0x15, 0x17, 0x1C),
                 BorderStyle = BorderStyle.FixedSingle,
                 UseSystemPasswordChar = true,
                 Visible = false
             };
+
+            lblSubNote = new Label
+            {
+                Location = new Point(26, 314),
+                Size = new Size(408, 20),
+                Font = new Font("Segoe UI", 8.25f),
+                ForeColor = Color.FromArgb(0x8C, 0x91, 0x9C),
+                Text = "Encrypted locally with Windows DPAPI — zero PowerShell required."
+            };
+
             chkStart = new CheckBox
             {
                 Text = "Start Freefall automatically when I sign in to Windows",
-                Location = new Point(22, 160),
+                Location = new Point(26, 284),
                 AutoSize = true,
                 Checked = SettingsStore.StartWithWindows,
                 Visible = false
             };
+
             btnAction = new Button
             {
-                Text = "Test",
-                Location = new Point(22, 194),
-                Size = new Size(190, 28),
+                Text = "Open Microphone Privacy",
+                Location = new Point(26, 282),
+                Size = new Size(210, 30),
                 FlatStyle = FlatStyle.Flat,
-                BackColor = Color.FromArgb(34, 38, 50),
-                ForeColor = Color.White,
+                BackColor = Color.FromArgb(0xF2, 0xF3, 0xF5),
+                ForeColor = Color.FromArgb(0x15, 0x17, 0x1C),
                 Cursor = Cursors.Hand,
                 Visible = false
             };
-            btnAction.FlatAppearance.BorderColor = Color.FromArgb(60, 68, 86);
+            btnAction.FlatAppearance.BorderColor = Color.FromArgb(0xD2, 0xD5, 0xDC);
             btnAction.Click += (s, e) => OnAction();
 
             btnBack = new Button
             {
                 Text = "Back",
-                Location = new Point(248, 224),
-                Size = new Size(80, 32),
+                Location = new Point(122, 344),
+                Size = new Size(76, 34),
                 FlatStyle = FlatStyle.Flat,
-                BackColor = Color.FromArgb(34, 38, 50),
-                ForeColor = Color.White,
+                BackColor = Color.White,
+                ForeColor = Color.FromArgb(0x5A, 0x60, 0x6C),
+                Font = new Font("Segoe UI", 9f),
                 Cursor = Cursors.Hand
             };
-            btnBack.FlatAppearance.BorderColor = Color.FromArgb(60, 68, 86);
+            btnBack.FlatAppearance.BorderSize = 0;
             btnBack.Click += (s, e) => { if (step > 0) { step--; Render(); } };
 
             btnNext = new Button
             {
-                Text = "Next",
-                Location = new Point(336, 224),
-                Size = new Size(86, 32),
+                Text = "Continue",
+                Location = new Point(26, 344),
+                Size = new Size(92, 34),
                 FlatStyle = FlatStyle.Flat,
-                BackColor = Color.FromArgb(0xFF, 0x72, 0x46),
+                BackColor = Color.FromArgb(0xFF, 0x62, 0x33),
                 ForeColor = Color.White,
-                Font = new Font("Segoe UI", 9f, FontStyle.Bold),
+                Font = new Font("Segoe UI Semibold", 9.25f),
                 Cursor = Cursors.Hand
             };
             btnNext.FlatAppearance.BorderSize = 0;
             btnNext.Click += (s, e) => OnNext();
 
-            Controls.AddRange(new Control[] { lblTitle, lblBody, txtKey, chkStart, btnAction, btnBack, btnNext });
+            var btnCloseWiz = new Button
+            {
+                Text = "×",
+                Location = new Point(424, 8),
+                Size = new Size(28, 24),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.Transparent,
+                ForeColor = Color.FromArgb(0x3B, 0x4A, 0x66),
+                Cursor = Cursors.Hand
+            };
+            btnCloseWiz.FlatAppearance.BorderSize = 0;
+            btnCloseWiz.Click += (s, e) => { DialogResult = DialogResult.Cancel; Close(); };
+            heroPanel.Controls.Add(btnCloseWiz);
+
+            Controls.AddRange(new Control[] { heroPanel, progressPanel, lblStepMeta, lblTitle, lblBody, cmbProvider, txtKey, lblSubNote, chkStart, btnAction, btnNext, btnBack });
             Render();
+        }
+
+        private static void DrawChip(Graphics g, string text, int x, int y, int w)
+        {
+            var r = new RectangleF(x, y, w, 24);
+            using (var p = UiTheme.RoundedPath(r, 12f))
+            using (var br = new SolidBrush(Color.FromArgb(232, 255, 255, 255)))
+                g.FillPath(br, p);
+            var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+            using (var br = new SolidBrush(Color.FromArgb(0x28, 0x2C, 0x34)))
+                g.DrawString(text, new Font("Segoe UI Semibold", 8.25f), br, r, sf);
         }
 
         private void Render()
         {
+            cmbProvider.Visible = false;
             txtKey.Visible = false;
             chkStart.Visible = false;
             btnAction.Visible = false;
-            btnBack.Enabled = step > 0;
-            btnNext.Text = step == 3 ? "Finish" : "Next";
+            btnBack.Visible = step > 0;
+            progressPanel.Invalidate();
+            lblStepMeta.Text = "Step " + (step + 1) + " of 6";
+            btnNext.Text = step == 5 ? "Finish" : "Continue";
 
             if (step == 0)
             {
-                lblTitle.Text = "Welcome to Freefall for Windows";
-                lblBody.Text =
-                    "Your voice-and-screen desktop companion.\n\n" +
-                    "• Press Ctrl + Space anytime to open Freefall.\n" +
-                    "• Choose Dry-run, Background, Drive, or Guide mode.\n" +
-                    "• Press Esc twice (or Stop) to stop immediately.";
+                lblTitle.Text = "Meet Freefall";
+                lblBody.Text = "Talk, it clicks. A voice-and-screen companion that operates Windows with your permission.";
+                lblSubNote.Text = "Press Ctrl+Space anytime. Press Esc twice to stop.";
             }
             else if (step == 1)
             {
-                lblTitle.Text = "1. Connect Your AI Key (Gemini)";
-                lblBody.Text =
-                    "Paste your Google Gemini API key below. It is encrypted locally with Windows DPAPI — zero PowerShell required.";
-                txtKey.Text = SettingsStore.GetKey("GEMINI_API_KEY");
-                txtKey.Visible = true;
+                lblTitle.Text = "Microphone access";
+                lblBody.Text = "Allow Microphone access in Windows Privacy Settings so Freefall can hear your voice.";
+                btnAction.Text = "Open Microphone Privacy";
+                btnAction.Visible = true;
+                lblSubNote.Text = "You can also type requests anytime.";
             }
             else if (step == 2)
             {
-                lblTitle.Text = "2. Microphone & Permissions";
-                lblBody.Text =
-                    "Allow Microphone access in Windows Privacy Settings so Freefall can hear you. Click below to open Windows Microphone settings.";
-                btnAction.Text = "Open Microphone Privacy";
-                btnAction.Visible = true;
+                lblTitle.Text = "Modes you control";
+                lblBody.Text = "Dry-run plans without clicking. Background acts silently. Drive uses your mouse. Guide draws arrows.";
+                lblSubNote.Text = "Dry-run is the default mode.";
+            }
+            else if (step == 3)
+            {
+                lblTitle.Text = "Pick a model";
+                lblBody.Text = "Any provider works. Your key is encrypted with Windows DPAPI and handed only to the local brain.";
+                cmbProvider.Visible = true;
+                txtKey.Text = SettingsStore.GetKey("GEMINI_API_KEY");
+                txtKey.Visible = true;
+                lblSubNote.Text = "Recommended: Google Gemini (gemini:gemini-3.1-flash-lite)";
+            }
+            else if (step == 4)
+            {
+                lblTitle.Text = "Local voice ready";
+                lblBody.Text = "Install optional offline Parakeet STT and Piper neural TTS later from Voice Manager in the footer.";
+                lblSubNote.Text = "No PowerShell or Python setup needed.";
             }
             else
             {
-                lblTitle.Text = "3. Ready to Fly";
-                lblBody.Text =
-                    "Freefall stays quietly in your system tray when closed.\n\n" +
-                    "Drive mode will always ask your permission before controlling your mouse and keyboard.";
+                lblTitle.Text = "Ready to fly";
+                lblBody.Text = "Freefall stays quietly in your system tray when closed and listens for Ctrl+Space.";
                 chkStart.Visible = true;
+                lblSubNote.Text = "Drive mode always asks before controlling your desktop.";
             }
         }
 
@@ -3006,18 +3278,24 @@ namespace FreefallGui
 
         private void OnNext()
         {
-            if (step == 1)
+            if (step == 3)
             {
                 string key = txtKey.Text.Trim();
                 if (!string.IsNullOrEmpty(key))
                 {
-                    SettingsStore.Keys["GEMINI_API_KEY"] = key;
-                    SettingsStore.ActiveEnvKey = "GEMINI_API_KEY";
-                    if (string.IsNullOrWhiteSpace(SettingsStore.Provider))
-                        SettingsStore.Provider = "gemini:gemini-3.1-flash-lite";
+                    string envKey = cmbProvider.SelectedIndex == 1 ? "OPENROUTER_API_KEY" :
+                                    cmbProvider.SelectedIndex == 2 ? "OPENAI_API_KEY" :
+                                    cmbProvider.SelectedIndex == 3 ? "ANTHROPIC_API_KEY" : "GEMINI_API_KEY";
+                    string defModel = cmbProvider.SelectedIndex == 1 ? "openrouter:anthropic/claude-haiku-5.5" :
+                                      cmbProvider.SelectedIndex == 2 ? "openai:gpt-5.4-mini" :
+                                      cmbProvider.SelectedIndex == 3 ? "anthropic:claude-sonnet-4-5" : "gemini:gemini-3.1-flash-lite";
+                    SettingsStore.Keys[envKey] = key;
+                    SettingsStore.ActiveEnvKey = envKey;
+                    if (string.IsNullOrWhiteSpace(SettingsStore.Provider) || cmbProvider.SelectedIndex >= 0)
+                        SettingsStore.Provider = defModel;
                 }
             }
-            if (step < 3)
+            if (step < 5)
             {
                 step++;
                 Render();
