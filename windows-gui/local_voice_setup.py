@@ -40,14 +40,18 @@ PARAKEET_REV = "676e7dfc730a954fba4463b3c03611ab513fa273"
 PARAKEET_FILES = {
     "config.json": ("config.json", "7bca5613d27a6afbd685bc7fed04a216e75370c5e62db1d14dbd97bbdc8b29cd"),
     "vocab.txt": ("vocab.txt", "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"),
-    "decoder_joint-model.int8.onnx": ("decoder_joint-model.int8.onnx", "eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70"),
-    "encoder-model.int8.onnx": ("encoder-model.int8.onnx", "6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09"),
+    "decoder_joint-model.int8.onnx": (
+        "decoder_joint-model.int8.onnx",
+        "eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70",
+    ),
+    "encoder-model.int8.onnx": (
+        "encoder-model.int8.onnx",
+        "6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09",
+    ),
 }
 
 PIPER_VOICE_NAME = "en_US-lessac-medium"
-PIPER_VOICE_BASE_URL = (
-    "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/"
-)
+PIPER_VOICE_BASE_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/"
 
 # Exact pinned packages for Python 3.13 win_amd64 (matching pyproject.toml local-stt extra).
 PARAKEET_WHEELS = [
@@ -95,7 +99,8 @@ def pick_wheel(pkg: str, ver: str) -> dict:
     urls = data.get("urls", [])
     py_tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
     candidates = [
-        u for u in urls
+        u
+        for u in urls
         if u["filename"].endswith(".whl")
         and (
             (py_tag in u["filename"] and "win_amd64" in u["filename"])
