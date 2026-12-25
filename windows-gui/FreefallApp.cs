@@ -80,6 +80,9 @@ namespace FreefallGui
         public static string VoiceLanguage = ""; // "", "en", "hi", "te"
         public static string SttEngine = "auto"; // "auto", "gemini", "windows"
         public static int TtsRate = 0; // -4..+4
+        public static int TtsVolume = 100; // 0..100
+        public static string TtsVoice = "";
+        public static bool ContinuousVoice = false;
         public static bool StartWithWindows = false;
         public static bool OnboardingDone = false;
         public static Dictionary<string, string> Keys = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -108,6 +111,9 @@ namespace FreefallGui
                         else if (k == "VOICE_LANG") VoiceLanguage = v;
                         else if (k == "STT_ENGINE" && !string.IsNullOrEmpty(v)) SttEngine = v;
                         else if (k == "TTS_RATE") { int r; if (int.TryParse(v, out r) && r >= -4 && r <= 4) TtsRate = r; }
+                        else if (k == "TTS_VOL") { int vol; if (int.TryParse(v, out vol) && vol >= 0 && vol <= 100) TtsVolume = vol; }
+                        else if (k == "TTS_VOICE") TtsVoice = v;
+                        else if (k == "CONTINUOUS_VOICE") ContinuousVoice = v == "1";
                         else if (k == "START_WITH_WIN") StartWithWindows = v == "1";
                         else if (k == "ONBOARDING_DONE") OnboardingDone = v == "1";
                         else if (k.StartsWith("KEY:")) Keys[k.Substring(4)] = v;
@@ -148,6 +154,9 @@ namespace FreefallGui
                 sb.Append("VOICE_LANG=").Append(VoiceLanguage ?? "").Append('\n');
                 sb.Append("STT_ENGINE=").Append(SttEngine ?? "auto").Append('\n');
                 sb.Append("TTS_RATE=").Append(TtsRate).Append('\n');
+                sb.Append("TTS_VOL=").Append(TtsVolume).Append('\n');
+                sb.Append("TTS_VOICE=").Append(TtsVoice ?? "").Append('\n');
+                sb.Append("CONTINUOUS_VOICE=").Append(ContinuousVoice ? "1" : "0").Append('\n');
                 sb.Append("START_WITH_WIN=").Append(StartWithWindows ? "1" : "0").Append('\n');
                 sb.Append("ONBOARDING_DONE=").Append(OnboardingDone ? "1" : "0").Append('\n');
                 foreach (var kv in Keys)
@@ -368,6 +377,161 @@ namespace FreefallGui
         }
     }
 
+    /// <summary>
+    /// Full virtual-desktop click-through vector ink overlay for Guide Mode
+    /// (circle, arrow, highlight, point, clear). Never intercepts mouse clicks.
+    /// </summary>
+    public class AnnotationOverlayForm : Form
+    {
+        private const int WS_EX_LAYERED = 0x80000;
+        private const int WS_EX_TRANSPARENT = 0x20;
+        private const int WS_EX_TOOLWINDOW = 0x80;
+        private const int WS_EX_NOACTIVATE = 0x08000000;
+
+        private class InkShape
+        {
+            public string Kind;
+            public int X1, Y1, X2, Y2, R;
+            public string Label;
+        }
+
+        private readonly List<InkShape> shapes = new List<InkShape>();
+        private readonly System.Windows.Forms.Timer clearTimer;
+
+        public AnnotationOverlayForm()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            DoubleBuffered = true;
+            BackColor = Color.Magenta;
+            TransparencyKey = Color.Magenta;
+            StartPosition = FormStartPosition.Manual;
+            Bounds = SystemInformation.VirtualScreen;
+
+            clearTimer = new System.Windows.Forms.Timer { Interval = 8000 };
+            clearTimer.Tick += (s, e) => ClearAll();
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+                return cp;
+            }
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        public bool TryHandleLine(string line)
+        {
+            if (string.IsNullOrWhiteSpace(line)) return false;
+            string t = line.Trim();
+            if (string.Equals(t, "clear", StringComparison.OrdinalIgnoreCase))
+            {
+                ClearAll();
+                return true;
+            }
+            var mc = Regex.Match(t, @"^circle\s+(\d+)\s+(\d+)\s+(\d+)", RegexOptions.IgnoreCase);
+            if (mc.Success)
+            {
+                Add(new InkShape { Kind = "circle", X1 = int.Parse(mc.Groups[1].Value), Y1 = int.Parse(mc.Groups[2].Value), R = int.Parse(mc.Groups[3].Value) });
+                return true;
+            }
+            var ma = Regex.Match(t, @"^arrow\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)", RegexOptions.IgnoreCase);
+            if (ma.Success)
+            {
+                Add(new InkShape { Kind = "arrow", X1 = int.Parse(ma.Groups[1].Value), Y1 = int.Parse(ma.Groups[2].Value), X2 = int.Parse(ma.Groups[3].Value), Y2 = int.Parse(ma.Groups[4].Value) });
+                return true;
+            }
+            var mh = Regex.Match(t, @"^highlight\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)", RegexOptions.IgnoreCase);
+            if (mh.Success)
+            {
+                Add(new InkShape { Kind = "highlight", X1 = int.Parse(mh.Groups[1].Value), Y1 = int.Parse(mh.Groups[2].Value), X2 = int.Parse(mh.Groups[3].Value), Y2 = int.Parse(mh.Groups[4].Value) });
+                return true;
+            }
+            var mp = Regex.Match(t, @"^point\s+(\d+)\s+(\d+)(?:\s+""([^""]*)"")?", RegexOptions.IgnoreCase);
+            if (mp.Success)
+            {
+                Add(new InkShape { Kind = "point", X1 = int.Parse(mp.Groups[1].Value), Y1 = int.Parse(mp.Groups[2].Value), Label = mp.Groups[3].Success ? mp.Groups[3].Value : "" });
+                return true;
+            }
+            return false;
+        }
+
+        private void Add(InkShape s)
+        {
+            if (InvokeRequired) { BeginInvoke(new Action(() => Add(s))); return; }
+            Bounds = SystemInformation.VirtualScreen;
+            shapes.Add(s);
+            if (!Visible) Show();
+            clearTimer.Stop();
+            clearTimer.Start();
+            Invalidate();
+        }
+
+        public void ClearAll()
+        {
+            if (InvokeRequired) { BeginInvoke(new Action(ClearAll)); return; }
+            clearTimer.Stop();
+            shapes.Clear();
+            if (Visible) Hide();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Color.Magenta);
+            int ox = Bounds.Left, oy = Bounds.Top;
+            var canopy = Color.FromArgb(0xFF, 0x72, 0x46);
+            using (var pen = new Pen(canopy, 3.5f))
+            using (var fill = new SolidBrush(Color.FromArgb(55, canopy)))
+            using (var pillBg = new SolidBrush(Color.FromArgb(235, 0x1D, 0x1F, 0x26)))
+            using (var font = new Font("Segoe UI", 9f, FontStyle.Bold))
+            using (var textBrush = new SolidBrush(Color.White))
+            {
+                foreach (var s in shapes)
+                {
+                    if (s.Kind == "circle")
+                    {
+                        g.DrawEllipse(pen, s.X1 - s.R - ox, s.Y1 - s.R - oy, s.R * 2, s.R * 2);
+                    }
+                    else if (s.Kind == "highlight")
+                    {
+                        var r = new Rectangle(s.X1 - ox, s.Y1 - oy, s.X2, s.Y2);
+                        g.FillRectangle(fill, r);
+                        g.DrawRectangle(pen, r);
+                    }
+                    else if (s.Kind == "arrow")
+                    {
+                        using (var ap = new Pen(canopy, 4f))
+                        {
+                            ap.EndCap = LineCap.ArrowAnchor;
+                            g.DrawLine(ap, s.X1 - ox, s.Y1 - oy, s.X2 - ox, s.Y2 - oy);
+                        }
+                    }
+                    else if (s.Kind == "point")
+                    {
+                        int px = s.X1 - ox, py = s.Y1 - oy;
+                        g.FillEllipse(fill, px - 16, py - 16, 32, 32);
+                        g.DrawEllipse(pen, px - 10, py - 10, 20, 20);
+                        if (!string.IsNullOrEmpty(s.Label))
+                        {
+                            SizeF sz = g.MeasureString(s.Label, font);
+                            var pr = new RectangleF(px + 14, py - 14, sz.Width + 14, sz.Height + 6);
+                            g.FillRectangle(pillBg, pr);
+                            g.DrawRectangle(pen, pr.X, pr.Y, pr.Width, pr.Height);
+                            g.DrawString(s.Label, font, textBrush, pr.X + 7, pr.Y + 3);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     public class CompanionForm : Form
     {
         [DllImport("user32.dll")]
@@ -426,6 +590,8 @@ namespace FreefallGui
         private string wavPath;
 
         private CursorBadgeForm cursorBadge;
+        private AnnotationOverlayForm annotationOverlay;
+        private System.Windows.Forms.Timer continuousTimer;
         private readonly List<string> recentTasks = new List<string>();
 
         // UI Controls
@@ -470,12 +636,25 @@ namespace FreefallGui
             clientExe = Path.Combine(baseDir, "bin", "freefall-windows.exe");
             brainPython = Path.Combine(baseDir, "brain", "python", "python.exe");
             cursorBadge = new CursorBadgeForm();
+            annotationOverlay = new AnnotationOverlayForm();
+            continuousTimer = new System.Windows.Forms.Timer { Interval = 650 };
+            continuousTimer.Tick += (s, e) =>
+            {
+                continuousTimer.Stop();
+                if (SettingsStore.ContinuousVoice && !isClosing && !isListening && !isRecordingWav && !isSpeaking && clientProcess == null)
+                    ToggleVoice();
+            };
 
             try
             {
                 synthesizer = new SpeechSynthesizer();
                 synthesizer.SpeakStarted += (s, e) => { isSpeaking = true; };
-                synthesizer.SpeakCompleted += (s, e) => { isSpeaking = false; };
+                synthesizer.SpeakCompleted += (s, e) =>
+                {
+                    isSpeaking = false;
+                    if (SettingsStore.ContinuousVoice && !isClosing && !e.Cancelled)
+                        BeginInvoke(new Action(() => { continuousTimer.Stop(); continuousTimer.Start(); }));
+                };
             }
             catch { synthesizer = null; }
 
@@ -1007,15 +1186,14 @@ namespace FreefallGui
                 {
                     SettingsStore.OnboardingDone = true;
                     SettingsStore.Save();
-                    var r = MessageBox.Show(
-                        this,
-                        "Welcome to Freefall for Windows!\n\n" +
-                        "Press Ctrl+Space anytime to open Freefall.\n" +
-                        "Click Yes to open Settings and add your Google Gemini / OpenRouter / OpenAI / Anthropic API key.",
-                        "Freefall First-Launch Setup",
-                        MessageBoxButtons.YesNo,
-                        MessageBoxIcon.Information);
-                    if (r == DialogResult.Yes) OpenSettings();
+                    using (var wiz = new OnboardingDialog())
+                    {
+                        if (wiz.ShowDialog(this) == DialogResult.OK)
+                        {
+                            lblProvider.Text = SettingsStore.Provider;
+                            screenConsentAccepted = false;
+                        }
+                    }
                 }
             }
             StartBrainAsync();
@@ -1105,6 +1283,11 @@ namespace FreefallGui
                 if (isListening || isRecordingWav) StopVoice();
                 synthesizer.SpeakAsyncCancelAll();
                 synthesizer.Rate = SettingsStore.TtsRate;
+                synthesizer.Volume = Math.Max(0, Math.Min(100, SettingsStore.TtsVolume));
+                if (!string.IsNullOrWhiteSpace(SettingsStore.TtsVoice))
+                {
+                    try { synthesizer.SelectVoice(SettingsStore.TtsVoice); } catch { }
+                }
                 isSpeaking = true;
                 synthesizer.SpeakAsync(SettingsStore.Redact(text));
             }
@@ -1557,6 +1740,8 @@ namespace FreefallGui
                     {
                         if (string.IsNullOrEmpty(ev.Data)) return;
                         Log(ev.Data, TextPrimary);
+                        if (currentMode == AgentMode.Guide && annotationOverlay != null)
+                            annotationOverlay.TryHandleLine(ev.Data);
                         if (ev.Data.StartsWith("say:"))
                         {
                             string msg = ev.Data.Substring(4).Trim();
@@ -1617,7 +1802,9 @@ namespace FreefallGui
 
         private void StopEverything()
         {
+            if (continuousTimer != null) continuousTimer.Stop();
             StopVoice();
+            try { if (annotationOverlay != null) annotationOverlay.ClearAll(); } catch { }
             try { if (synthesizer != null) synthesizer.SpeakAsyncCancelAll(); } catch { }
             try
             {
@@ -1680,6 +1867,8 @@ namespace FreefallGui
             try { if (recognizer != null) recognizer.Dispose(); } catch { }
             try { if (synthesizer != null) synthesizer.Dispose(); } catch { }
             try { if (cursorBadge != null) { cursorBadge.HideBadge(); cursorBadge.Dispose(); } } catch { }
+            try { if (annotationOverlay != null) { annotationOverlay.ClearAll(); annotationOverlay.Dispose(); } } catch { }
+            try { if (continuousTimer != null) { continuousTimer.Stop(); continuousTimer.Dispose(); } } catch { }
         }
     }
 
@@ -1694,7 +1883,10 @@ namespace FreefallGui
         private readonly ComboBox cmbLang;
         private readonly ComboBox cmbStt;
         private readonly NumericUpDown numTtsRate;
+        private readonly NumericUpDown numTtsVol;
+        private readonly ComboBox cmbVoice;
         private readonly CheckBox chkSpeak;
+        private readonly CheckBox chkContinuous;
         private readonly CheckBox chkStartup;
 
         [DllImport("winmm.dll", EntryPoint = "mciSendStringW", CharSet = CharSet.Unicode)]
@@ -1711,7 +1903,7 @@ namespace FreefallGui
         public SettingsDialog()
         {
             Text = "Freefall Settings";
-            Size = new Size(460, 520);
+            Size = new Size(460, 620);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
@@ -1915,19 +2107,113 @@ namespace FreefallGui
                 ForeColor = Color.White
             };
 
+            var lblVol = new Label { Text = "Vol", Location = new Point(20, 404), AutoSize = true };
+            numTtsVol = new NumericUpDown
+            {
+                Location = new Point(52, 400),
+                Size = new Size(60, 24),
+                Minimum = 0,
+                Maximum = 100,
+                Value = Math.Max(0, Math.Min(100, SettingsStore.TtsVolume)),
+                BackColor = Color.FromArgb(34, 38, 50),
+                ForeColor = Color.White
+            };
+
+            var lblVoice = new Label { Text = "Voice", Location = new Point(122, 404), AutoSize = true };
+            cmbVoice = new ComboBox
+            {
+                Location = new Point(164, 400),
+                Size = new Size(260, 24),
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                BackColor = Color.FromArgb(34, 38, 50),
+                ForeColor = Color.White
+            };
+            cmbVoice.Items.Add("(Default Windows Voice)");
+            int selectedVoice = 0;
+            try
+            {
+                using (var synth = new SpeechSynthesizer())
+                {
+                    foreach (var v in synth.GetInstalledVoices())
+                    {
+                        if (!v.Enabled) continue;
+                        cmbVoice.Items.Add(v.VoiceInfo.Name);
+                        if (string.Equals(v.VoiceInfo.Name, SettingsStore.TtsVoice, StringComparison.OrdinalIgnoreCase))
+                            selectedVoice = cmbVoice.Items.Count - 1;
+                    }
+                }
+            }
+            catch { }
+            cmbVoice.SelectedIndex = selectedVoice;
+
+            chkContinuous = new CheckBox
+            {
+                Text = "Continuous voice conversation (auto-listen after reply)",
+                Location = new Point(20, 434),
+                AutoSize = true,
+                Checked = SettingsStore.ContinuousVoice,
+                ForeColor = Color.FromArgb(226, 232, 240)
+            };
+
             chkStartup = new CheckBox
             {
                 Text = "Start Freefall automatically with Windows (Ctrl+Space)",
-                Location = new Point(20, 398),
+                Location = new Point(20, 462),
                 AutoSize = true,
                 Checked = SettingsStore.StartWithWindows,
                 ForeColor = Color.FromArgb(226, 232, 240)
             };
 
+            var btnParakeet = new Button
+            {
+                Text = "Parakeet Status",
+                Location = new Point(20, 494),
+                Size = new Size(130, 28),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(34, 38, 50),
+                ForeColor = Color.White,
+                Cursor = Cursors.Hand
+            };
+            btnParakeet.FlatAppearance.BorderColor = Color.FromArgb(60, 68, 86);
+            btnParakeet.Click += (s, e) =>
+            {
+                MessageBox.Show(
+                    this,
+                    "NVIDIA Parakeet TDT 0.6B v3 (local ONNX, ~670 MB + 121 MB runtime) is optional and not pre-bundled in the Windows installer.\n\n" +
+                    "Recommended right now: 'Gemini STT' (supports English, Hindi, Telugu with your existing Gemini key, zero extra download) or 'Windows STT (local)' (offline).\n\n" +
+                    "For Parakeet on Python 3.12/3.13, install the optional 'local-stt' extra and download 'parakeet:v3'.",
+                    "Local Speech Model (Parakeet)",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+            };
+
+            var btnWizard = new Button
+            {
+                Text = "Run Setup Wizard",
+                Location = new Point(160, 494),
+                Size = new Size(136, 28),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(34, 38, 50),
+                ForeColor = Color.White,
+                Cursor = Cursors.Hand
+            };
+            btnWizard.FlatAppearance.BorderColor = Color.FromArgb(60, 68, 86);
+            btnWizard.Click += (s, e) =>
+            {
+                using (var wiz = new OnboardingDialog())
+                {
+                    if (wiz.ShowDialog(this) == DialogResult.OK)
+                    {
+                        LoadPreset(true);
+                        chkStartup.Checked = SettingsStore.StartWithWindows;
+                    }
+                }
+            };
+
             var btnSave = new Button
             {
                 Text = "Save & Restart Brain",
-                Location = new Point(204, 434),
+                Location = new Point(204, 534),
                 Size = new Size(144, 32),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = Color.FromArgb(0xFF, 0x72, 0x46),
@@ -1941,7 +2227,7 @@ namespace FreefallGui
             var btnCancel = new Button
             {
                 Text = "Cancel",
-                Location = new Point(356, 434),
+                Location = new Point(356, 534),
                 Size = new Size(68, 32),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = Color.FromArgb(34, 38, 50),
@@ -1956,7 +2242,8 @@ namespace FreefallGui
                 lblP, cmbProvider, lblM, txtModel, lblKeyHint, txtApiKey, chkShow,
                 lblT, numTimeout, lblBg, txtPrivateApp, chkSpeak, lblLang, cmbLang,
                 btnTestMic, btnTestSpk, btnPrivacy, lblStt, cmbStt, lblRate, numTtsRate,
-                chkStartup, btnSave, btnCancel
+                lblVol, numTtsVol, lblVoice, cmbVoice, chkContinuous, chkStartup,
+                btnParakeet, btnWizard, btnSave, btnCancel
             });
 
             int idx = 0;
@@ -2009,8 +2296,186 @@ namespace FreefallGui
             SettingsStore.SttEngine = cmbStt.SelectedIndex == 1 ? "gemini" :
                                       cmbStt.SelectedIndex == 2 ? "windows" : "auto";
             SettingsStore.TtsRate = (int)numTtsRate.Value;
+            SettingsStore.TtsVolume = (int)numTtsVol.Value;
+            SettingsStore.TtsVoice = cmbVoice.SelectedIndex > 0 ? cmbVoice.SelectedItem.ToString() : "";
+            SettingsStore.ContinuousVoice = chkContinuous.Checked;
             SettingsStore.StartWithWindows = chkStartup.Checked;
             SettingsStore.ApplyStartupRegistry(SettingsStore.StartWithWindows);
+            SettingsStore.Save();
+            DialogResult = DialogResult.OK;
+            Close();
+        }
+    }
+
+    public class OnboardingDialog : Form
+    {
+        private int step = 0;
+        private readonly Label lblTitle;
+        private readonly Label lblBody;
+        private readonly TextBox txtKey;
+        private readonly CheckBox chkStart;
+        private readonly Button btnBack;
+        private readonly Button btnNext;
+        private readonly Button btnAction;
+
+        public OnboardingDialog()
+        {
+            Text = "Freefall Setup Wizard";
+            Size = new Size(460, 310);
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterParent;
+            BackColor = Color.FromArgb(0x1D, 0x1F, 0x26);
+            ForeColor = Color.FromArgb(0xF3, 0xF4, 0xF7);
+            Font = new Font("Segoe UI", 9.25f, FontStyle.Regular);
+
+            lblTitle = new Label
+            {
+                Location = new Point(22, 18),
+                Size = new Size(400, 28),
+                Font = new Font("Segoe UI", 13f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(0xFF, 0x72, 0x46)
+            };
+            lblBody = new Label
+            {
+                Location = new Point(22, 54),
+                Size = new Size(400, 96),
+                ForeColor = Color.FromArgb(0xE2, 0xE8, 0xF0)
+            };
+            txtKey = new TextBox
+            {
+                Location = new Point(22, 158),
+                Size = new Size(400, 26),
+                BackColor = Color.FromArgb(0x15, 0x17, 0x1C),
+                ForeColor = Color.White,
+                BorderStyle = BorderStyle.FixedSingle,
+                UseSystemPasswordChar = true,
+                Visible = false
+            };
+            chkStart = new CheckBox
+            {
+                Text = "Start Freefall automatically when I sign in to Windows",
+                Location = new Point(22, 160),
+                AutoSize = true,
+                Checked = SettingsStore.StartWithWindows,
+                Visible = false
+            };
+            btnAction = new Button
+            {
+                Text = "Test",
+                Location = new Point(22, 194),
+                Size = new Size(190, 28),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(34, 38, 50),
+                ForeColor = Color.White,
+                Cursor = Cursors.Hand,
+                Visible = false
+            };
+            btnAction.FlatAppearance.BorderColor = Color.FromArgb(60, 68, 86);
+            btnAction.Click += (s, e) => OnAction();
+
+            btnBack = new Button
+            {
+                Text = "Back",
+                Location = new Point(248, 224),
+                Size = new Size(80, 32),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(34, 38, 50),
+                ForeColor = Color.White,
+                Cursor = Cursors.Hand
+            };
+            btnBack.FlatAppearance.BorderColor = Color.FromArgb(60, 68, 86);
+            btnBack.Click += (s, e) => { if (step > 0) { step--; Render(); } };
+
+            btnNext = new Button
+            {
+                Text = "Next",
+                Location = new Point(336, 224),
+                Size = new Size(86, 32),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(0xFF, 0x72, 0x46),
+                ForeColor = Color.White,
+                Font = new Font("Segoe UI", 9f, FontStyle.Bold),
+                Cursor = Cursors.Hand
+            };
+            btnNext.FlatAppearance.BorderSize = 0;
+            btnNext.Click += (s, e) => OnNext();
+
+            Controls.AddRange(new Control[] { lblTitle, lblBody, txtKey, chkStart, btnAction, btnBack, btnNext });
+            Render();
+        }
+
+        private void Render()
+        {
+            txtKey.Visible = false;
+            chkStart.Visible = false;
+            btnAction.Visible = false;
+            btnBack.Enabled = step > 0;
+            btnNext.Text = step == 3 ? "Finish" : "Next";
+
+            if (step == 0)
+            {
+                lblTitle.Text = "Welcome to Freefall for Windows";
+                lblBody.Text =
+                    "Your voice-and-screen desktop companion.\n\n" +
+                    "• Press Ctrl + Space anytime to open Freefall.\n" +
+                    "• Choose Dry-run, Background, Drive, or Guide mode.\n" +
+                    "• Press Esc twice (or Stop) to stop immediately.";
+            }
+            else if (step == 1)
+            {
+                lblTitle.Text = "1. Connect Your AI Key (Gemini)";
+                lblBody.Text =
+                    "Paste your Google Gemini API key below. It is encrypted locally with Windows DPAPI — zero PowerShell required.";
+                txtKey.Text = SettingsStore.GetKey("GEMINI_API_KEY");
+                txtKey.Visible = true;
+            }
+            else if (step == 2)
+            {
+                lblTitle.Text = "2. Microphone & Permissions";
+                lblBody.Text =
+                    "Allow Microphone access in Windows Privacy Settings so Freefall can hear you. Click below to open Windows Microphone settings.";
+                btnAction.Text = "Open Microphone Privacy";
+                btnAction.Visible = true;
+            }
+            else
+            {
+                lblTitle.Text = "3. Ready to Fly";
+                lblBody.Text =
+                    "Freefall stays quietly in your system tray when closed.\n\n" +
+                    "Drive mode will always ask your permission before controlling your mouse and keyboard.";
+                chkStart.Visible = true;
+            }
+        }
+
+        private void OnAction()
+        {
+            try { Process.Start("ms-settings:privacy-microphone"); } catch { }
+        }
+
+        private void OnNext()
+        {
+            if (step == 1)
+            {
+                string key = txtKey.Text.Trim();
+                if (!string.IsNullOrEmpty(key))
+                {
+                    SettingsStore.Keys["GEMINI_API_KEY"] = key;
+                    SettingsStore.ActiveEnvKey = "GEMINI_API_KEY";
+                    if (string.IsNullOrWhiteSpace(SettingsStore.Provider))
+                        SettingsStore.Provider = "gemini:gemini-3.1-flash-lite";
+                }
+            }
+            if (step < 3)
+            {
+                step++;
+                Render();
+                return;
+            }
+            SettingsStore.StartWithWindows = chkStart.Checked;
+            SettingsStore.ApplyStartupRegistry(SettingsStore.StartWithWindows);
+            SettingsStore.OnboardingDone = true;
             SettingsStore.Save();
             DialogResult = DialogResult.OK;
             Close();
