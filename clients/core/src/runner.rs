@@ -88,7 +88,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--allow-drive] [--private NAME] [--seconds N] [--yes] [--show-password-managers]";
+pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--allow-drive] [--private NAME] [--seconds N] [--yes] [--show-password-managers]\n       --fake  use a simulated desktop without touching this screen (model runs separately)";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
