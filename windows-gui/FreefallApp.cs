@@ -2451,8 +2451,27 @@ namespace FreefallGui
                     MessageBoxButtons.YesNoCancel,
                     MessageBoxIcon.Question);
                 if (dr == DialogResult.Cancel) return;
-                btnParakeet.Enabled = false;
                 string cmdArg = dr == DialogResult.Yes ? "install-parakeet-model" : "install-piper";
+                long needBytes = dr == DialogResult.Yes ? (1200L * 1024 * 1024) : (300L * 1024 * 1024);
+                try
+                {
+                    string root = Path.GetPathRoot(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
+                    var di = new DriveInfo(root);
+                    if (di.AvailableFreeSpace < needBytes)
+                    {
+                        MessageBox.Show(
+                            this,
+                            "Not enough free disk space on " + root + " (" +
+                            (di.AvailableFreeSpace / (1024 * 1024)) + " MB available, " +
+                            (needBytes / (1024 * 1024)) + " MB recommended).",
+                            "Insufficient Disk Space",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Warning);
+                        return;
+                    }
+                }
+                catch { }
+                btnParakeet.Enabled = false;
                 ThreadPool.QueueUserWorkItem(_ =>
                 {
                     try
