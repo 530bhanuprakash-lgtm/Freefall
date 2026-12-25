@@ -40,9 +40,9 @@ jobs:
           & $csc /nologo /target:winexe /optimize+ `
             "/win32manifest:$guiManifest" `
             "/out:$guiOut" `
-            /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll `
-            /reference:System.Security.dll "/reference:$speechDll" `
-            "$guiSrc"
+            /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll `
+            /reference:System.Security.dll /reference:System.Net.Http.dll "/reference:$speechDll" `
+            @($guiSrc)
           if ($LASTEXITCODE -ne 0) { throw "FreefallApp.exe compilation failed" }
           Copy-Item -LiteralPath (Resolve-Path "windows-gui\local_voice_setup.py").Path -Destination (Join-Path $stageFull "local_voice_setup.py") -Force
 

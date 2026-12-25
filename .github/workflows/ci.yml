@@ -323,7 +323,7 @@ jobs:
           & $csc /nologo /target:winexe /optimize+ `
             "/win32manifest:$guiManifest" `
             "/out:$guiOut" `
-            /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll `
-            /reference:System.Security.dll "/reference:$speechDll" `
-            "$guiSrc"
+            /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll `
+            /reference:System.Security.dll /reference:System.Net.Http.dll "/reference:$speechDll" `
+            @($guiSrc)
           if ($LASTEXITCODE -ne 0) { throw "FreefallApp.cs failed to compile" }
