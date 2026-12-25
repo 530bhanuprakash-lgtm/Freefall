@@ -434,6 +434,7 @@ fn wait_for_task<T: Transport>(
     wait_for_task_with_progress(c, budget, elapsed, &mut |_| {})
 }
 
+#[cfg(test)]
 fn wait_for_task_with_progress<T: Transport>(
     c: &mut Client<T>,
     budget: Duration,
@@ -918,7 +919,10 @@ mod tests {
         let a = parse_args(&s(&["--fake", "--text", "hi"])).unwrap();
         assert!(!a.confirm_ask);
         assert!(a.stop_file.is_none());
-        assert_eq!(crate::safety::ConfirmPolicy::default(), crate::safety::ConfirmPolicy::Deny);
+        assert_eq!(
+            crate::safety::ConfirmPolicy::default(),
+            crate::safety::ConfirmPolicy::Deny
+        );
 
         let b = parse_args(&s(&[
             "--fake",
