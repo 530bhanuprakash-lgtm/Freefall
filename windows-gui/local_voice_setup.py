@@ -506,20 +506,25 @@ def cmd_serve() -> int:
         line = line.strip()
         if not line:
             continue
+        req_id = None
         try:
             req = json.loads(line)
+            if not isinstance(req, dict):
+                log(json.dumps({"id": None, "ok": False, "error": "request must be a JSON object"}))
+                continue
+            req_id = req.get("id")
             cmd = req.get("cmd")
             if cmd == "ping":
-                log(json.dumps({"ok": True}))
+                log(json.dumps({"id": req_id, "ok": True}))
             elif cmd == "quit":
-                log(json.dumps({"ok": True}))
+                log(json.dumps({"id": req_id, "ok": True}))
                 return 0
             elif cmd == "transcribe":
                 if parakeet_model is None:
                     parakeet_model = _load_parakeet()
                 pcm = load_wav_16k_mono(req["wav"])
                 text = str(parakeet_model.recognize(pcm, sample_rate=16000)).strip()
-                log(json.dumps({"ok": True, "text": text}))
+                log(json.dumps({"id": req_id, "ok": True, "text": text}))
             elif cmd == "speak":
                 if piper_bundle is None:
                     piper_bundle = _load_piper()
@@ -531,11 +536,11 @@ def cmd_serve() -> int:
                 vol = int(req.get("volume", 100))
                 if vol < 100:
                     scale_wav_volume(out_wav, vol)
-                log(json.dumps({"ok": True, "out": out_wav}))
+                log(json.dumps({"id": req_id, "ok": True, "out": out_wav}))
             else:
-                log(json.dumps({"ok": False, "error": f"unknown command: {cmd}"}))
+                log(json.dumps({"id": req_id, "ok": False, "error": f"unknown command: {cmd}"}))
         except Exception as exc:
-            log(json.dumps({"ok": False, "error": str(exc)}))
+            log(json.dumps({"id": req_id, "ok": False, "error": str(exc)}))
     return 0
 
 
