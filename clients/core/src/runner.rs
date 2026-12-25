@@ -129,14 +129,22 @@ pub fn exit_code(result: Result<(), String>) -> i32 {
 /// second brain that cannot get the port.
 pub const ANOTHER_FREEFALL_EXIT: i32 = 3;
 
-pub fn main(client_name: &str, real: fn() -> Result<Backends, String>) -> i32 {
+pub fn cli_args() -> Result<Args, i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let a = match parse_args(&args) {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{USAGE}");
+        return Err(0);
+    }
+    parse_args(&args).map_err(|e| {
+        eprintln!("{e}");
+        2
+    })
+}
+
+pub fn main(client_name: &str, real: fn() -> Result<Backends, String>) -> i32 {
+    let a = match cli_args() {
         Ok(a) => a,
-        Err(e) => {
-            eprintln!("{e}");
-            return 2;
-        }
+        Err(code) => return code,
     };
     let backends = if a.fake {
         fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0
