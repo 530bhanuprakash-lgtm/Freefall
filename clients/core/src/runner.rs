@@ -88,7 +88,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--allow-drive] [--private NAME] [--seconds N] [--yes] [--show-password-managers]";
+pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--allow-drive] [--private NAME] [--seconds N] [--yes] [--show-password-managers]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -133,6 +133,8 @@ pub fn cli_args() -> Result<Args, i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{USAGE}");
+        println!("       --fake  use a simulated desktop without touching this screen (model runs locally)");
+        println!("       [--max-width N]  scale screenshots down to at most N px wide (default 1920)");
         return Err(0);
     }
     parse_args(&args).map_err(|e| {

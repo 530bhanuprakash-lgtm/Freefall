@@ -53,7 +53,7 @@ jobs:
   dmg:
     name: dmg
     needs: version
-    if: false
+    if: ${{ vars.BUILD_MACOS_DMG == 'true' }}
     runs-on: macos-latest
     timeout-minutes: 90
     # The signing and notary secrets live in this environment only (Settings,
