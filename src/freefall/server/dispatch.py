@@ -12,9 +12,18 @@ from .. import draw
 from ..act.quartz import DryRunBackend
 from ..act.events import sync_held
 from ..act.executor import Executor, ExecResult
-from ..brain.loop import STOPPED_BEFORE_SEND, Brain
+from ..brain.loop import NO_ACKNOWLEDGEMENT, STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
-from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
+from ..commands import (
+    COORD_VERBS,
+    ELEMENT_REF_VERBS,
+    GUIDE_VERBS,
+    MAX_ACT_LINES,
+    MUTATING,
+    Command,
+    describe_command,
+    parse_line,
+)
 from ..elements import _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
@@ -340,8 +349,14 @@ class WireSink(Executor):
             return ExecResult(cmd, error=s.held_message())
         s.sent_cmd_id = s.cmd_id
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
-        if not reply or reply.get("ok") is not True:
-            return ExecResult(cmd, error=(reply or {}).get("error") or "no acknowledgement")
+        if reply is None:
+            # Sent, and the app never answered: it may have run. The planner is
+            # told that, not "it failed", so it checks the screen instead of
+            # repeating a click that already happened.
+            return ExecResult(cmd, error=NO_ACKNOWLEDGEMENT)
+        if not isinstance(reply, dict) or reply.get("ok") is not True:
+            error = reply.get("error") if isinstance(reply, dict) else None
+            return ExecResult(cmd, error=error or "refused by the app")
         if cmd.verb in MUTATING:
             acked = s.clock.now()
             s.acted.append((acked, cmd.verb, cmd.raw))
@@ -504,6 +519,8 @@ class SessionBrain(Brain):
         """A line the Windows app refused for another window in front, after
         it may have sent part of it (a Return in a typed text can have gone
         out): a send in it counts as sent, so the next send there asks."""
+        if super()._may_have_sent(cmd, error):
+            return True
         return bool(covered(error, cmd, self.executor.s)) and in_parts(cmd)
 
     def frontmost_app(self):
@@ -771,10 +788,27 @@ class SessionBrain(Brain):
         await self.report_updates()
         return result
 
-    async def raw(self, lines):
+    async def raw(self, lines, untasked=True):
+        """Run command lines the caller wrote (MCP act, Live act, Insert,
+        Instant) through the gate and the client. `untasked`: no task text
+        stands behind them, so a pixel line on no known element asks when the
+        offline check scores it (gate.assess); Instant passes False, the
+        user's own spoken command at their pointer."""
         frame = self.ring.newest()
         if not frame or not lines:
             raise ValueError("need a frame and at least one command")
+        if any(not isinstance(line, str) for line in lines):
+            # A batch is text. Refuse a number or a null here, where the caller
+            # can see which of its lines was not a string, instead of letting the
+            # line parser fail with an AttributeError deep in the call.
+            raise ValueError("invalid command batch: every line must be a string")
+        if len(lines) > MAX_ACT_LINES:
+            # Refused before any line is parsed or posted: running only the first
+            # few and reporting on them would make the caller retry the batch and
+            # repeat what already ran.
+            raise ValueError(
+                f"invalid command batch: {len(lines)} lines; one act call takes at most {MAX_ACT_LINES} and none ran"
+            )
         # The table read for this frame, as a planner turn waits for it
         # (BrainLoop._turn): the client sends it just after the frame.
         table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
@@ -787,6 +821,9 @@ class SessionBrain(Brain):
         self.table, self._table_for = table, frame.seq
         # Keys an earlier act holds down turn these lines into chords, as in a turn.
         self._planned_held = set(self.gate.held)
+        # No task text stands behind these lines (gate.assess, `untasked`);
+        # cleared when the batch ends.
+        self.gate.untasked = untasked
         with self.acting():
             try:
                 for i, cmd in enumerate(commands, 1):
@@ -810,6 +847,7 @@ class SessionBrain(Brain):
                 # MCP act, Live act and Insert end here, and the caller then goes
                 # back to Listening: never leave the mouse button down.
                 await self._let_go_bounded("direct commands ended")
+                self.gate.untasked = False
         return self.confirmed
 
     async def _release_after_stalled_move(self):
