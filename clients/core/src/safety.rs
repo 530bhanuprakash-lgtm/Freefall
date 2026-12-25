@@ -132,6 +132,8 @@ pub enum ConfirmPolicy {
     #[default]
     Deny,
     Approve,
+    /// Ask the host/GUI over stdout (`confirm? <summary>`) and read `y`/`n` on stdin.
+    Ask,
 }
 
 /// May a command with `cmd_mode` run in a session in `session_mode`?

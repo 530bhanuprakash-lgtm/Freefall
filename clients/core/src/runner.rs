@@ -43,6 +43,12 @@ pub struct Args {
     /// Explicitly authorize Drive mode (real mouse/keyboard control) after
     /// the user approved the desktop control consent prompt.
     pub allow_drive: bool,
+    /// Prompt the host/GUI on stdout (`confirm? <summary>`) and read `y`/`n`
+    /// on stdin instead of auto-denying confirmation requests.
+    pub confirm_ask: bool,
+    /// Optional path to a stop-request file; when created by the host GUI,
+    /// the client stops cooperatively and releases held input.
+    pub stop_file: Option<String>,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -56,6 +62,8 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         yes: false,
         show_password_managers: false,
         allow_drive: false,
+        confirm_ask: false,
+        stop_file: None,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -70,6 +78,8 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--yes" => a.yes = true,
             "--show-password-managers" => a.show_password_managers = true,
             "--allow-drive" => a.allow_drive = true,
+            "--confirm-ask" => a.confirm_ask = true,
+            "--stop-file" => a.stop_file = Some(value()?),
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -88,7 +98,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--allow-drive] [--private NAME] [--seconds N] [--yes] [--show-password-managers]\n       --fake  use a simulated desktop without touching this screen (model runs separately)";
+pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--allow-drive] [--confirm-ask] [--stop-file PATH] [--private NAME] [--seconds N] [--yes] [--show-password-managers]\n       --fake  use a simulated desktop without touching this screen (model runs separately)";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -234,6 +244,13 @@ pub fn run_with_output(
     cfg.mode = a.mode;
     cfg.drive_consent = a.mode == Mode::Drive && a.allow_drive;
     cfg.hide_password_managers = !a.show_password_managers;
+    cfg.echo_draw = client_name.starts_with("freefall-windows");
+    if a.confirm_ask {
+        cfg.confirm = crate::safety::ConfirmPolicy::Ask;
+    }
+    if let Some(path) = &a.stop_file {
+        let _ = std::fs::remove_file(path);
+    }
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -306,22 +323,34 @@ pub fn run_with_output(
     let start = Instant::now();
     let mut printed_results = 0usize;
     let mut printed_said = 0usize;
-    let outcome = wait_for_task_with_progress(&mut c, Duration::from_secs(a.seconds), || start.elapsed(), &mut |c| {
-        while printed_results < c.results.len() {
-            let r = &c.results[printed_results];
-            output(format!(
-                "{} ok={} {}",
-                r.cmd_id,
-                r.ok,
-                r.error.as_deref().unwrap_or_default()
-            ));
-            printed_results += 1;
-        }
-        while printed_said < c.said.len() {
-            output(format!("say: {}", c.said[printed_said]));
-            printed_said += 1;
-        }
-    });
+    let mut printed_drawn = 0usize;
+    let stop_path = a.stop_file.as_deref().map(std::path::Path::new);
+    let outcome = wait_for_task_with_stop(
+        &mut c,
+        Duration::from_secs(a.seconds),
+        || start.elapsed(),
+        stop_path,
+        &mut |c| {
+            while printed_results < c.results.len() {
+                let r = &c.results[printed_results];
+                output(format!(
+                    "{} ok={} {}",
+                    r.cmd_id,
+                    r.ok,
+                    r.error.as_deref().unwrap_or_default()
+                ));
+                printed_results += 1;
+            }
+            while printed_said < c.said.len() {
+                output(format!("say: {}", c.said[printed_said]));
+                printed_said += 1;
+            }
+            while printed_drawn < c.drawn.len() {
+                output(c.drawn[printed_drawn].clone());
+                printed_drawn += 1;
+            }
+        },
+    );
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
@@ -335,6 +364,9 @@ pub fn run_with_output(
     }
     for s in c.said.iter().skip(printed_said) {
         output(format!("say: {s}"));
+    }
+    for d in c.drawn.iter().skip(printed_drawn) {
+        output(d.clone());
     }
     if c.stopped() {
         output("stopped: Esc pressed twice".into());
@@ -405,7 +437,17 @@ fn wait_for_task<T: Transport>(
 fn wait_for_task_with_progress<T: Transport>(
     c: &mut Client<T>,
     budget: Duration,
+    elapsed: impl FnMut() -> Duration,
+    on_progress: &mut impl FnMut(&Client<T>),
+) -> Result<(), String> {
+    wait_for_task_with_stop(c, budget, elapsed, None, on_progress)
+}
+
+fn wait_for_task_with_stop<T: Transport>(
+    c: &mut Client<T>,
+    budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
+    stop_file: Option<&std::path::Path>,
     on_progress: &mut impl FnMut(&Client<T>),
 ) -> Result<(), String> {
     let mut last_frame = Duration::ZERO;
@@ -413,6 +455,14 @@ fn wait_for_task_with_progress<T: Transport>(
         let remaining = budget.saturating_sub(elapsed());
         if remaining.is_zero() {
             break;
+        }
+        if let Some(path) = stop_file
+            && path.exists()
+        {
+            let _ = std::fs::remove_file(path);
+            c.stop("Stop requested");
+            on_progress(c);
+            return Ok(());
         }
         c.poll_user()?;
         if c.stopped() {
@@ -861,5 +911,94 @@ mod tests {
                 .as_deref(),
             Some("FixtureApp")
         );
+    }
+
+    #[test]
+    fn confirm_ask_and_stop_file_parse_and_deny_stays_default() {
+        let a = parse_args(&s(&["--fake", "--text", "hi"])).unwrap();
+        assert!(!a.confirm_ask);
+        assert!(a.stop_file.is_none());
+        assert_eq!(crate::safety::ConfirmPolicy::default(), crate::safety::ConfirmPolicy::Deny);
+
+        let b = parse_args(&s(&[
+            "--fake",
+            "--text",
+            "hi",
+            "--confirm-ask",
+            "--stop-file",
+            "freefall.stop",
+        ]))
+        .unwrap();
+        assert!(b.confirm_ask);
+        assert_eq!(b.stop_file.as_deref(), Some("freefall.stop"));
+        assert!(parse_args(&s(&["--stop-file"])).is_err());
+    }
+
+    #[test]
+    fn guide_draw_lines_echo_only_when_enabled() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        for (echo, expect_count) in [(true, 2usize), (false, 0usize)] {
+            let (transport, mut brain) = mem_pair();
+            let (backends, _) = fakes::backends(None);
+            let mut cfg = ClientConfig::new(if echo { "freefall-windows/0.2" } else { "test" });
+            cfg.mode = Mode::Guide;
+            cfg.echo_draw = echo;
+            let mut c = Client::new(cfg, transport, backends);
+            let created = json!({"session": "s_1", "brain": "test"});
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+                .unwrap();
+            c.start(Duration::from_secs(1)).unwrap();
+            let cmds = json!({"cmds": [
+                {"cmd_id": "c1", "line": "circle 100 200 30"},
+                {"cmd_id": "c2", "line": "clear"},
+                {"cmd_id": "c3", "line": "say hello"}
+            ]});
+            brain
+                .send_text(encode(ev::COMMANDS, Some("s_1"), 0.5, 2, &cmds))
+                .unwrap();
+            c.pump(Duration::from_millis(100)).unwrap();
+            assert_eq!(c.drawn.len(), expect_count);
+            if echo {
+                assert_eq!(c.drawn[0], "circle 100 200 30");
+                assert_eq!(c.drawn[1], "clear");
+            }
+        }
+    }
+
+    #[test]
+    fn stop_file_stops_task_and_removes_file() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let stop_path = std::env::temp_dir().join(format!(
+            "freefall_test_stop_{}_{}.flag",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&stop_path, b"stop").unwrap();
+
+        let (transport, mut brain) = mem_pair();
+        let (backends, _) = fakes::backends(None);
+        let cfg = ClientConfig::new("freefall-windows/0.2");
+        let mut c = Client::new(cfg, transport, backends);
+        let created = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+
+        let budget = Duration::from_secs(5);
+        let outcome = wait_for_task_with_stop(&mut c, budget, || Duration::ZERO, Some(&stop_path), &mut |_| {});
+        assert_eq!(outcome, Ok(()));
+        assert!(c.stopped());
+        assert!(!stop_path.exists());
     }
 }

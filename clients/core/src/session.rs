@@ -40,6 +40,9 @@ pub struct ClientConfig {
     /// Black out password manager windows in every frame (on by default;
     /// `--show-password-managers` turns it off).
     pub hide_password_managers: bool,
+    /// Echo Guide-mode draw lines (`circle`, `arrow`, `highlight`, `point`,
+    /// `clear`) into `Client::drawn` so an overlay GUI can render them.
+    pub echo_draw: bool,
 }
 
 impl ClientConfig {
@@ -53,6 +56,7 @@ impl ClientConfig {
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
             hide_password_managers: true,
+            echo_draw: false,
         }
     }
 }
@@ -203,6 +207,8 @@ pub struct Client<T: Transport> {
     pub said: Vec<String>,
     pub labels: Vec<String>,
     pub results: Vec<CommandResult>,
+    /// Guide-mode draw lines echoed for a host overlay (when `cfg.echo_draw`).
+    pub drawn: Vec<String>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
 }
@@ -235,6 +241,7 @@ impl<T: Transport> Client<T> {
             said: Vec::new(),
             labels: Vec::new(),
             results: Vec::new(),
+            drawn: Vec::new(),
             refusals: Vec::new(),
         }
     }
@@ -245,6 +252,17 @@ impl<T: Transport> Client<T> {
 
     pub fn stopped(&self) -> bool {
         self.stopped
+    }
+
+    /// Cooperatively stop the session (used by GUI `--stop-file` cancellation).
+    pub fn stop(&mut self, why: &str) {
+        if !self.stopped {
+            self.arbiter.kill.trigger(why);
+            self.stopped = true;
+            self.queue.clear();
+            self.wake = None;
+            let _ = self.release_input();
+        }
     }
 
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
@@ -490,7 +508,17 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let approved = match self.cfg.confirm {
+                    ConfirmPolicy::Deny => false,
+                    ConfirmPolicy::Approve => !self.stopped,
+                    ConfirmPolicy::Ask => {
+                        if self.stopped {
+                            false
+                        } else {
+                            ask_terminal(&r.summary)
+                        }
+                    }
+                };
                 // The summary is the line asked about: a typed value prints as its length.
                 self.log
                     .push(without_typed_text(&format!("confirm {:?}: {}", approved, r.summary)));
@@ -591,6 +619,19 @@ impl<T: Transport> Client<T> {
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
         if !line.posts_input() {
+            if self.cfg.echo_draw
+                && let Line::NoInput { ref verb } = line
+                && matches!(verb.as_str(), "circle" | "arrow" | "highlight" | "point" | "clear")
+            {
+                let mapping = c
+                    .frame_seq
+                    .or(c.seq)
+                    .and_then(|seq| self.frames.iter().find(|(s, _)| *s == seq).map(|(_, m)| *m))
+                    .or_else(|| self.frames.back().map(|(_, m)| *m));
+                if let Some(echo) = overlay_line(&c.line, mapping.as_ref()) {
+                    self.drawn.push(echo);
+                }
+            }
             return Ok(json!({ "via": "noop" }));
         }
         let target = self.binding();
@@ -944,6 +985,90 @@ impl<T: Transport> Client<T> {
     /// The CLI prints these once at exit, after releasing input.
     pub fn refusal_hints(&self) -> impl Iterator<Item = String> + '_ {
         self.refusals.iter().map(|r| format!("{}: {}", r.cmd_id, r.hint))
+    }
+}
+
+/// Ask a host GUI (or interactive terminal) whether to run a confirmed action.
+/// Never prints typed secret text. Only `"y"` or `"yes"` approves.
+fn ask_terminal(summary: &str) -> bool {
+    use std::io::{self, BufRead, Write};
+    let clean = without_typed_text(summary);
+    let mut out = io::stdout();
+    if writeln!(out, "confirm? {clean}").is_err() || out.flush().is_err() {
+        return false;
+    }
+    let mut reply = String::new();
+    if io::stdin().lock().read_line(&mut reply).is_err() {
+        return false;
+    }
+    matches!(reply.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+/// Format a Guide-mode draw line for a host overlay, remapping screenshot
+/// pixels into global screen coordinates when a frame mapping is available.
+pub fn overlay_line(raw: &str, mapping: Option<&Mapping>) -> Option<String> {
+    let trimmed = raw.trim();
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    let verb = parts.first()?.to_ascii_lowercase();
+    let map_xy = |x: f64, y: f64| -> (i64, i64) {
+        if let Some(m) = mapping {
+            let [w, h] = m.frame;
+            if w > 0 && h > 0 {
+                let sx = m.region[2] / w as f64;
+                let sy = m.region[3] / h as f64;
+                return (
+                    (m.region[0] + x * sx).round() as i64,
+                    (m.region[1] + y * sy).round() as i64,
+                );
+            }
+        }
+        (x.round() as i64, y.round() as i64)
+    };
+    let num = |i: usize| parts.get(i).and_then(|s| s.trim_end_matches(',').parse::<f64>().ok());
+    match verb.as_str() {
+        "clear" => Some("clear".into()),
+        "point" if parts.len() >= 3 => {
+            let (x, y) = map_xy(num(1)?, num(2)?);
+            Some(format!("point {x} {y}"))
+        }
+        "circle" if parts.len() >= 4 => {
+            let (x, y) = map_xy(num(1)?, num(2)?);
+            let r_raw = num(3)?;
+            let r = if let Some(m) = mapping {
+                if m.frame[0] > 0 {
+                    (r_raw * (m.region[2] / m.frame[0] as f64)).round() as i64
+                } else {
+                    r_raw.round() as i64
+                }
+            } else {
+                r_raw.round() as i64
+            };
+            Some(format!("circle {x} {y} {}", r.max(4)))
+        }
+        "arrow" if parts.len() >= 5 => {
+            let (x1, y1) = map_xy(num(1)?, num(2)?);
+            let (x2, y2) = map_xy(num(3)?, num(4)?);
+            Some(format!("arrow {x1} {y1} {x2} {y2}"))
+        }
+        "highlight" if parts.len() >= 5 => {
+            let (x, y) = map_xy(num(1)?, num(2)?);
+            let w_raw = num(3)?;
+            let h_raw = num(4)?;
+            let (w, h) = if let Some(m) = mapping {
+                if m.frame[0] > 0 && m.frame[1] > 0 {
+                    (
+                        (w_raw * (m.region[2] / m.frame[0] as f64)).round() as i64,
+                        (h_raw * (m.region[3] / m.frame[1] as f64)).round() as i64,
+                    )
+                } else {
+                    (w_raw.round() as i64, h_raw.round() as i64)
+                }
+            } else {
+                (w_raw.round() as i64, h_raw.round() as i64)
+            };
+            Some(format!("highlight {x} {y} {} {}", w.max(4), h.max(4)))
+        }
+        _ => None,
     }
 }
 

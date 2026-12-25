@@ -312,3 +312,18 @@ jobs:
           python -I scripts/ci/check_msi.py tables $msi[0].FullName
           if ($LASTEXITCODE -ne 0) { throw "the MSI is incomplete (see above)" }
           clients/windows/packaging/check-msi.ps1 -Msi $msi[0].FullName
+      - name: Compile the Windows GUI (csc syntax gate)
+        shell: pwsh
+        run: |
+          $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          $speechDll = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WPF\System.Speech.dll"
+          $guiSrc = (Resolve-Path "windows-gui\FreefallApp.cs").Path
+          $guiManifest = (Resolve-Path "windows-gui\app.manifest").Path
+          $guiOut = Join-Path $env:RUNNER_TEMP "FreefallApp.check.exe"
+          & $csc /nologo /target:winexe /optimize+ `
+            "/win32manifest:$guiManifest" `
+            "/out:$guiOut" `
+            /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll `
+            /reference:System.Security.dll "/reference:$speechDll" `
+            "$guiSrc"
+          if ($LASTEXITCODE -ne 0) { throw "FreefallApp.cs failed to compile" }

@@ -36,10 +36,14 @@ jobs:
           git fetch upstream main --depth=1
 
           # Copy upstream changes into the working tree without overwriting
-          # or adding workflow files (preserves our Windows release setup,
-          # Drive mode unlock in runner.rs, and GUI app, and avoids
-          # GITHUB_TOKEN workflow-push restrictions).
-          git checkout upstream/main -- . ':!.github/workflows' ':!scripts/ci/release_files.py' ':!windows-gui' ':!clients/core/src/runner.rs'
+          # fork-maintained files listed in scripts/ci/upstream-sync-keep.txt.
+          pathspecs=(.)
+          while IFS= read -r line; do
+            line="${line%%#*}"
+            line="$(printf '%s' "$line" | tr -d '\r' | xargs)"
+            [ -n "$line" ] && pathspecs+=(":!$line")
+          done < scripts/ci/upstream-sync-keep.txt
+          git checkout upstream/main -- "${pathspecs[@]}"
 
           if git diff --cached --quiet && git diff --quiet; then
             echo "changed=false" >> "$GITHUB_OUTPUT"

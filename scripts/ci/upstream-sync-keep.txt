@@ -1,0 +1,12 @@
+# Paths preserved when syncing updates from walidboulanouar/freefall.
+# One repository-relative path per line. Lines starting with # are comments.
+.github/workflows
+scripts/ci/release_files.py
+scripts/ci/upstream-sync-keep.txt
+windows-gui
+clients/core/src/lines.rs
+clients/core/src/safety.rs
+clients/core/src/session.rs
+clients/core/src/runner.rs
+tests/test_windows_voice_helper.py
+docs/release_readiness_matrix.md

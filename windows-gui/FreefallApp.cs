@@ -537,6 +537,76 @@ namespace FreefallGui
     /// Keeps Parakeet and Piper models loaded in memory across requests (~275ms warm STT)
     /// with request IDs, timeouts, crash recovery, and clean shutdown.
     /// </summary>
+    public static class Proc
+    {
+        public class Result
+        {
+            public int ExitCode;
+            public string Stdout;
+            public string Stderr;
+            public bool TimedOut;
+        }
+
+        public static Result Run(string fileName, string args, int timeoutMs)
+        {
+            return Run(fileName, args, timeoutMs, null);
+        }
+
+        public static Result Run(string fileName, string args, int timeoutMs, Dictionary<string, string> env)
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = fileName,
+                Arguments = args,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            if (env != null)
+            {
+                foreach (var kv in env)
+                    psi.EnvironmentVariables[kv.Key] = kv.Value;
+            }
+            var outBuf = new StringBuilder();
+            var errBuf = new StringBuilder();
+            var outLock = new object();
+            var errLock = new object();
+            var res = new Result();
+            using (var p = new Process { StartInfo = psi })
+            {
+                p.OutputDataReceived += (s, ev) =>
+                {
+                    if (ev.Data != null)
+                        lock (outLock) outBuf.AppendLine(ev.Data);
+                };
+                p.ErrorDataReceived += (s, ev) =>
+                {
+                    if (ev.Data != null)
+                        lock (errLock) errBuf.AppendLine(ev.Data);
+                };
+                p.Start();
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+                if (!p.WaitForExit(timeoutMs))
+                {
+                    res.TimedOut = true;
+                    try { p.Kill(); } catch { }
+                    try { p.WaitForExit(2000); } catch { }
+                }
+                else
+                {
+                    // Flush async stdout/stderr callbacks before reading buffers.
+                    p.WaitForExit();
+                    res.ExitCode = p.ExitCode;
+                }
+            }
+            res.Stdout = outBuf.ToString();
+            res.Stderr = errBuf.ToString();
+            return res;
+        }
+    }
+
     public class LocalVoiceWorker : IDisposable
     {
         private readonly string pythonExe;
@@ -734,9 +804,10 @@ namespace FreefallGui
         private readonly string baseDir;
         private readonly string clientExe;
         private readonly string brainPython;
-        private readonly int port = 8765;
+        private int port = 8765;
 
         private string ownerToken;
+        private string stopFilePath;
         private Process brainProcess;
         private Process clientProcess;
         private bool isClosing;
@@ -757,6 +828,7 @@ namespace FreefallGui
         private CursorBadgeForm cursorBadge;
         private AnnotationOverlayForm annotationOverlay;
         private System.Windows.Forms.Timer continuousTimer;
+        private System.Windows.Forms.Timer wavTimer;
         private LocalVoiceWorker voiceWorker;
         private readonly List<string> recentTasks = new List<string>();
 
@@ -1395,18 +1467,21 @@ namespace FreefallGui
                     lblStatusDot.ForeColor = AccentPurple;
                     btnMic.Text = "Stop";
                     btnMic.BackColor = AccentPurple;
+                    btnStop.Text = "Stop listening";
                     btnStop.Visible = true;
                     cursorBadge.ShowState("Listening...", AccentPurple);
                     break;
                 case CompanionState.Thinking:
                     lblStatusDot.ForeColor = AccentBlue;
                     btnSend.Enabled = false;
+                    btnStop.Text = "Stop task";
                     btnStop.Visible = true;
                     cursorBadge.ShowState("Thinking...", AccentBlue);
                     break;
                 case CompanionState.Acting:
                     lblStatusDot.ForeColor = AccentAmber;
                     btnSend.Enabled = false;
+                    btnStop.Text = "Stop (Esc x2)";
                     btnStop.Visible = true;
                     cursorBadge.ShowState("Freefall acting", AccentAmber);
                     break;
@@ -1532,6 +1607,26 @@ namespace FreefallGui
             return sb.ToString();
         }
 
+        private static int FindFreePort(int preferred)
+        {
+            try
+            {
+                var l = new TcpListener(IPAddress.Loopback, preferred);
+                l.Start();
+                int p = ((IPEndPoint)l.LocalEndpoint).Port;
+                l.Stop();
+                return p;
+            }
+            catch
+            {
+                var l = new TcpListener(IPAddress.Loopback, 0);
+                l.Start();
+                int p = ((IPEndPoint)l.LocalEndpoint).Port;
+                l.Stop();
+                return p;
+            }
+        }
+
         private void StartBrainAsync()
         {
             if (!File.Exists(brainPython) || !File.Exists(clientExe))
@@ -1544,6 +1639,7 @@ namespace FreefallGui
             SetState(CompanionState.Starting, "Starting brain...");
             SetStep("Starting local Freefall brain...");
             StopBrain();
+            port = FindFreePort(8765);
             ownerToken = GenerateToken();
 
             ThreadPool.QueueUserWorkItem(_ =>
@@ -1584,13 +1680,22 @@ namespace FreefallGui
                         if (!string.IsNullOrEmpty(ev.Data))
                             Log("[brain] " + ev.Data, AccentRed);
                     };
+                    proc.Exited += (s, ev) =>
+                    {
+                        if (isClosing || brainProcess != proc) return;
+                        int code = -1;
+                        try { code = proc.ExitCode; } catch { }
+                        Log("[brain] exited unexpectedly (code " + code + ")", AccentRed);
+                        SetState(CompanionState.Error, "Brain stopped");
+                        SetStep("Brain exited unexpectedly. Send a task to restart.");
+                    };
 
                     proc.Start();
                     proc.BeginOutputReadLine();
                     proc.BeginErrorReadLine();
                     brainProcess = proc;
 
-                    bool ready = false;
+                    bool portOpen = false;
                     for (int i = 0; i < 60 && !isClosing; i++)
                     {
                         if (proc.HasExited) break;
@@ -1601,7 +1706,7 @@ namespace FreefallGui
                                 var ar = tcp.BeginConnect("127.0.0.1", port, null, null);
                                 if (ar.AsyncWaitHandle.WaitOne(250) && tcp.Connected)
                                 {
-                                    ready = true;
+                                    portOpen = true;
                                     break;
                                 }
                             }
@@ -1610,16 +1715,41 @@ namespace FreefallGui
                         Thread.Sleep(500);
                     }
 
+                    bool ready = false;
+                    if (portOpen && !isClosing && !proc.HasExited)
+                    {
+                        var env = new Dictionary<string, string>();
+                        env["FREEFALL_OWNER_TOKEN"] = ownerToken;
+                        env["FREEFALL_OWNER_BRAIN"] = "ws://127.0.0.1:" + port + "/v1/session";
+                        var probe = Proc.Run(
+                            clientExe,
+                            "--fake --brain ws://127.0.0.1:" + port + "/v1/session",
+                            8000,
+                            env);
+                        if (!probe.TimedOut && probe.ExitCode == 0)
+                        {
+                            ready = true;
+                            string hint = (probe.Stdout ?? "").Trim();
+                            if (!string.IsNullOrEmpty(hint))
+                                Log("[probe] " + hint, AccentAmber);
+                        }
+                        else
+                        {
+                            string err = (probe.Stderr ?? probe.Stdout ?? "").Trim();
+                            Log("[probe] handshake failed: " + err, AccentRed);
+                        }
+                    }
+
                     if (isClosing) return;
                     if (ready)
                     {
                         SetState(CompanionState.Ready, "Ready");
-                        SetStep("Brain connected on 127.0.0.1:" + port);
+                        SetStep("Brain verified on 127.0.0.1:" + port);
                     }
                     else
                     {
                         SetState(CompanionState.Error, "Brain failed");
-                        SetStep("Brain did not start. Click 'Show Brain Log'.");
+                        SetStep("Brain handshake failed. Click 'Show Brain Log'.");
                     }
                 }
                 catch (Exception ex)
@@ -1676,6 +1806,9 @@ namespace FreefallGui
                 if (recognizer == null)
                 {
                     recognizer = new SpeechRecognitionEngine();
+                    recognizer.BabbleTimeout = TimeSpan.FromSeconds(2);
+                    recognizer.InitialSilenceTimeout = TimeSpan.FromSeconds(6);
+                    recognizer.EndSilenceTimeout = TimeSpan.FromSeconds(1.2);
                     recognizer.LoadGrammar(new DictationGrammar());
                     recognizer.SetInputToDefaultAudioDevice();
                     recognizer.SpeechRecognized += (s, ev) =>
@@ -1693,14 +1826,27 @@ namespace FreefallGui
                     };
                     recognizer.RecognizeCompleted += (s, ev) =>
                     {
-                        if (isListening)
+                        BeginInvoke(new Action(() =>
                         {
-                            BeginInvoke(new Action(() =>
+                            if (!isListening) return;
+                            isListening = false;
+                            if (ev.Error != null)
                             {
-                                isListening = false;
+                                Log("Windows STT error: " + ev.Error.Message, AccentRed);
+                                SetAnswer("Speech recognition failed: " + ev.Error.Message);
+                                SetState(CompanionState.Error, "Mic error");
+                            }
+                            else if (ev.InitialSilenceTimeout || ev.BabbleTimeout || ev.Result == null)
+                            {
+                                SetStep("No speech detected. Try again.");
+                                if (clientProcess == null)
+                                    SetState(CompanionState.Ready, "Ready");
+                            }
+                            else if (clientProcess == null)
+                            {
                                 SetState(CompanionState.Ready, "Ready");
-                            }));
-                        }
+                            }
+                        }));
                     };
                 }
                 isListening = true;
@@ -1730,8 +1876,20 @@ namespace FreefallGui
                 if (r2 != 0) throw new InvalidOperationException("Cannot start recording (MCI code " + r2 + ").");
                 isRecordingWav = true;
                 isListening = true;
+                if (wavTimer == null)
+                {
+                    wavTimer = new System.Windows.Forms.Timer { Interval = 20000 };
+                    wavTimer.Tick += (s, ev) =>
+                    {
+                        wavTimer.Stop();
+                        if (isRecordingWav)
+                            FinishWavRecordingAndTranscribe();
+                    };
+                }
+                wavTimer.Stop();
+                wavTimer.Start();
                 SetState(CompanionState.Listening, "Listening...");
-                SetStep("Recording via Gemini STT — click Stop when done speaking.");
+                SetStep("Recording — click Stop when done (auto-stops at 20s).");
             }
             catch (Exception ex)
             {
@@ -1745,11 +1903,12 @@ namespace FreefallGui
 
         private void FinishWavRecordingAndTranscribe()
         {
+            if (wavTimer != null) wavTimer.Stop();
             string localWav = wavPath;
             isRecordingWav = false;
             isListening = false;
             SetState(CompanionState.Thinking, "Transcribing...");
-            SetStep("Sending audio to Gemini for transcription...");
+            SetStep(SettingsStore.SttEngine == "parakeet" ? "Transcribing locally with Parakeet..." : "Sending audio to Gemini for transcription...");
 
             try
             {
@@ -1858,9 +2017,7 @@ namespace FreefallGui
                     using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
                     {
                         string raw = sr.ReadToEnd();
-                        var m = Regex.Match(raw, "\"text\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
-                        if (!m.Success) return "";
-                        return Regex.Unescape(m.Groups[1].Value).Trim();
+                        return ExtractGeminiText(raw);
                     }
                 }
                 catch (WebException wex)
@@ -1883,6 +2040,64 @@ namespace FreefallGui
             }
         }
 
+        private static int MatchBracket(string s, int openIdx, char openCh, char closeCh)
+        {
+            int depth = 0;
+            bool inStr = false;
+            for (int i = openIdx; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (inStr)
+                {
+                    if (c == '\\') i++;
+                    else if (c == '"') inStr = false;
+                    continue;
+                }
+                if (c == '"') inStr = true;
+                else if (c == openCh) depth++;
+                else if (c == closeCh)
+                {
+                    depth--;
+                    if (depth == 0) return i;
+                }
+            }
+            return -1;
+        }
+
+        private static string ExtractGeminiText(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            int cIdx = raw.IndexOf("\"candidates\"", StringComparison.Ordinal);
+            if (cIdx < 0) return "";
+            int arrOpen = raw.IndexOf('[', cIdx);
+            if (arrOpen < 0) return "";
+            int arrClose = MatchBracket(raw, arrOpen, '[', ']');
+            if (arrClose < 0) return "";
+            string cands = raw.Substring(arrOpen, arrClose - arrOpen + 1);
+            int pIdx = cands.IndexOf("\"parts\"", StringComparison.Ordinal);
+            if (pIdx < 0) return "";
+            int pOpen = cands.IndexOf('[', pIdx);
+            if (pOpen < 0) return "";
+            int pClose = MatchBracket(cands, pOpen, '[', ']');
+            if (pClose < 0) return "";
+            int pos = pOpen + 1;
+            var sb = new StringBuilder();
+            while (pos < pClose)
+            {
+                int objOpen = cands.IndexOf('{', pos);
+                if (objOpen < 0 || objOpen > pClose) break;
+                int objClose = MatchBracket(cands, objOpen, '{', '}');
+                if (objClose < 0) break;
+                string part = cands.Substring(objOpen, objClose - objOpen + 1);
+                pos = objClose + 1;
+                if (Regex.IsMatch(part, "\"thought\"\\s*:\\s*true")) continue;
+                var m = Regex.Match(part, "\"text\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+                if (m.Success)
+                    sb.Append(Regex.Unescape(m.Groups[1].Value));
+            }
+            return sb.ToString().Trim();
+        }
+
         private static string JsonEscape(string s)
         {
             return (s ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", " ").Replace("\n", " ");
@@ -1890,6 +2105,7 @@ namespace FreefallGui
 
         private void StopVoice()
         {
+            if (wavTimer != null) wavTimer.Stop();
             isListening = false;
             if (isRecordingWav)
             {
@@ -1910,6 +2126,13 @@ namespace FreefallGui
         {
             if (string.IsNullOrWhiteSpace(task) || clientProcess != null) return;
             StopVoice();
+
+            if (brainProcess == null || brainProcess.HasExited)
+            {
+                SetAnswer("The Freefall brain was stopped. Restarting it now — please try again once Ready.");
+                StartBrainAsync();
+                return;
+            }
 
             // Security guard: never submit, log, or remember API keys typed into the task box.
             if (SettingsStore.LooksLikeSecret(task))
@@ -1962,13 +2185,17 @@ namespace FreefallGui
                 default: modeFlag = "--mode dry-run"; break;
             }
 
+            stopFilePath = Path.Combine(Path.GetTempPath(), "freefall_stop_" + Guid.NewGuid().ToString("N") + ".flag");
             string args = "--yes " + modeFlag +
+                          " --confirm-ask" +
+                          " --stop-file \"" + stopFilePath + "\"" +
                           " --seconds " + SettingsStore.TimeoutSeconds +
                           " --brain ws://127.0.0.1:" + port + "/v1/session" +
                           " --text \"" + task.Replace("\"", "'") + "\"";
 
             Log("> [" + currentMode + "] " + task, AccentBlue);
 
+            string localStopFile = stopFilePath;
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 string lastSay = "";
@@ -1981,6 +2208,7 @@ namespace FreefallGui
                         WorkingDirectory = baseDir,
                         UseShellExecute = false,
                         CreateNoWindow = true,
+                        RedirectStandardInput = true,
                         RedirectStandardOutput = true,
                         RedirectStandardError = true
                     };
@@ -1993,6 +2221,34 @@ namespace FreefallGui
                     proc.OutputDataReceived += (s, ev) =>
                     {
                         if (string.IsNullOrEmpty(ev.Data)) return;
+                        if (ev.Data.StartsWith("confirm? "))
+                        {
+                            string promptText = ev.Data.Substring("confirm? ".Length).Trim();
+                            bool yes = false;
+                            try
+                            {
+                                Invoke(new Action(() =>
+                                {
+                                    var dr = MessageBox.Show(
+                                        this,
+                                        "Freefall asks permission before running:\n\n" + promptText + "\n\nAllow this action?",
+                                        "Confirm Action",
+                                        MessageBoxButtons.YesNo,
+                                        MessageBoxIcon.Warning,
+                                        MessageBoxDefaultButton.Button2);
+                                    yes = (dr == DialogResult.Yes);
+                                }));
+                            }
+                            catch { yes = false; }
+                            try
+                            {
+                                proc.StandardInput.WriteLine(yes ? "y" : "n");
+                                proc.StandardInput.Flush();
+                            }
+                            catch { }
+                            Log("confirm " + (yes ? "approved" : "denied") + ": " + promptText, yes ? AccentAmber : TextMuted);
+                            return;
+                        }
                         Log(ev.Data, TextPrimary);
                         if (currentMode == AgentMode.Guide && annotationOverlay != null)
                             annotationOverlay.TryHandleLine(ev.Data);
@@ -2038,6 +2294,7 @@ namespace FreefallGui
                 }
                 finally
                 {
+                    try { if (!string.IsNullOrEmpty(localStopFile) && File.Exists(localStopFile)) File.Delete(localStopFile); } catch { }
                     clientProcess = null;
                     SetState(CompanionState.Ready, "Ready");
                 }
@@ -2061,12 +2318,26 @@ namespace FreefallGui
             try { if (annotationOverlay != null) annotationOverlay.ClearAll(); } catch { }
             try { if (piperPlayer != null) piperPlayer.Stop(); } catch { }
             try { if (synthesizer != null) synthesizer.SpeakAsyncCancelAll(); } catch { }
-            try
+            var procToStop = clientProcess;
+            string flag = stopFilePath;
+            if (procToStop != null)
             {
-                if (clientProcess != null && !clientProcess.HasExited)
-                    clientProcess.Kill();
+                try
+                {
+                    if (!procToStop.HasExited && !string.IsNullOrEmpty(flag))
+                        File.WriteAllText(flag, "stop");
+                }
+                catch { }
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    try
+                    {
+                        if (!procToStop.HasExited && !procToStop.WaitForExit(1500))
+                            procToStop.Kill();
+                    }
+                    catch { }
+                });
             }
-            catch { }
             SetStep("Stopped by user.");
             Log("Stopped by user.", AccentAmber);
             SetState(CompanionState.Ready, "Ready");
@@ -2125,6 +2396,7 @@ namespace FreefallGui
             try { if (cursorBadge != null) { cursorBadge.HideBadge(); cursorBadge.Dispose(); } } catch { }
             try { if (annotationOverlay != null) { annotationOverlay.ClearAll(); annotationOverlay.Dispose(); } } catch { }
             try { if (continuousTimer != null) { continuousTimer.Stop(); continuousTimer.Dispose(); } } catch { }
+            try { if (wavTimer != null) { wavTimer.Stop(); wavTimer.Dispose(); } } catch { }
         }
     }
 
@@ -2577,23 +2849,11 @@ namespace FreefallGui
 
         private static void RunHelper(string py, string helper, string arg)
         {
-            var psi = new ProcessStartInfo
-            {
-                FileName = py,
-                Arguments = "-I -B \"" + helper + "\" " + arg,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-            using (var p = Process.Start(psi))
-            {
-                string stdout = p.StandardOutput.ReadToEnd();
-                string stderr = p.StandardError.ReadToEnd();
-                p.WaitForExit();
-                if (p.ExitCode != 0)
-                    throw new InvalidOperationException(string.IsNullOrWhiteSpace(stderr) ? stdout : stderr);
-            }
+            var r = Proc.Run(py, "-I -B \"" + helper + "\" " + arg, 180000);
+            if (r.TimedOut)
+                throw new TimeoutException("Voice helper timed out after 180s.");
+            if (r.ExitCode != 0)
+                throw new InvalidOperationException(string.IsNullOrWhiteSpace(r.Stderr) ? r.Stdout : r.Stderr);
         }
     }
 
@@ -2878,30 +3138,18 @@ namespace FreefallGui
             {
                 try
                 {
-                    var psi = new ProcessStartInfo
+                    var r = Proc.Run(pyExe, "-I -B \"" + helperPath + "\" status", 15000);
+                    string o = (r.Stdout ?? "").Trim();
+                    bool pkRt = o.Contains("\"parakeet_runtime\": true");
+                    bool pkMd = o.Contains("\"parakeet_model\": true");
+                    bool ppOk = o.Contains("\"piper_ready\": true");
+                    BeginInvoke(new Action(() =>
                     {
-                        FileName = pyExe,
-                        Arguments = "-I -B \"" + helperPath + "\" status",
-                        UseShellExecute = false,
-                        CreateNoWindow = true,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true
-                    };
-                    using (var p = Process.Start(psi))
-                    {
-                        string o = p.StandardOutput.ReadToEnd().Trim();
-                        p.WaitForExit(15000);
-                        bool pkRt = o.Contains("\"parakeet_runtime\": true");
-                        bool pkMd = o.Contains("\"parakeet_model\": true");
-                        bool ppOk = o.Contains("\"piper_ready\": true");
-                        BeginInvoke(new Action(() =>
-                        {
-                            lblStatus.Text =
-                                "Parakeet Runtime: " + (pkRt ? "Ready" : "Missing") +
-                                "   |   Parakeet Model: " + (pkMd ? "Verified" : "Missing") +
-                                "\nPiper Neural TTS: " + (ppOk ? "Ready (en_US-lessac-medium)" : "Not installed");
-                        }));
-                    }
+                        lblStatus.Text =
+                            "Parakeet Runtime: " + (pkRt ? "Ready" : "Missing") +
+                            "   |   Parakeet Model: " + (pkMd ? "Verified" : "Missing") +
+                            "\nPiper Neural TTS: " + (ppOk ? "Ready (en_US-lessac-medium)" : "Not installed");
+                    }));
                 }
                 catch (Exception ex) { AppendLog("Status error: " + ex.Message); }
             });
@@ -3146,13 +3394,9 @@ namespace FreefallGui
                 {
                     try
                     {
-                        var psi = new ProcessStartInfo { FileName = py, Arguments = "-I -B \"" + helper + "\" status", UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
-                        using (var p = Process.Start(psi))
-                        {
-                            string o = p.StandardOutput.ReadToEnd().Trim();
-                            p.WaitForExit(15000);
-                            Add("[PASS] Local Voice Status: " + o);
-                        }
+                        var r = Proc.Run(py, "-I -B \"" + helper + "\" status", 15000);
+                        string o = (r.Stdout ?? "").Trim();
+                        Add((!r.TimedOut && r.ExitCode == 0 ? "[PASS]" : "[WARN]") + " Local Voice Status: " + o);
                     }
                     catch (Exception ex) { Add("[FAIL] Local Voice Status: " + ex.Message); }
                 }
