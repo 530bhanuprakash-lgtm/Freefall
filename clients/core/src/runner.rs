@@ -248,9 +248,16 @@ pub fn run_with_output(
     if a.confirm_ask {
         cfg.confirm = crate::safety::ConfirmPolicy::Ask;
     }
-    if let Some(path) = &a.stop_file {
-        let _ = std::fs::remove_file(path);
-    }
+    // GUI stop files are unique to a run. A stop can arrive while the client
+    // is starting or waiting for the handshake. Never discard that request.
+    let stop_path = a.stop_file.as_deref().map(std::path::Path::new);
+    let check_stop = || {
+        if stop_path.is_some_and(std::path::Path::exists) {
+            return Err("Stop requested".to_string());
+        }
+        Ok(())
+    };
+    check_stop()?;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -310,6 +317,7 @@ pub fn run_with_output(
         recipients.extend(disclosure::brain_recipient(&a.brain));
         gate.check(&recipients, &mut output)?;
     }
+    check_stop()?;
     let sent = c.capture_once()?;
     for line in log_lines("capture", c.log.drain(..)) {
         output(line);
@@ -319,12 +327,12 @@ pub fn run_with_output(
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
     }
+    check_stop()?;
     c.send_text(text)?;
     let start = Instant::now();
     let mut printed_results = 0usize;
     let mut printed_said = 0usize;
     let mut printed_drawn = 0usize;
-    let stop_path = a.stop_file.as_deref().map(std::path::Path::new);
     let outcome = wait_for_task_with_stop(
         &mut c,
         Duration::from_secs(a.seconds),
@@ -988,6 +996,22 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::write(&stop_path, b"stop").unwrap();
+
+        let args = parse_args(&s(&[
+            "--fake",
+            "--text",
+            "hello",
+            "--stop-file",
+            stop_path.to_str().unwrap(),
+        ]))
+        .unwrap();
+        let (backends, handles) = fakes::backends(None);
+        assert_eq!(
+            run("freefall-windows/0.2", &args, backends),
+            Err("Stop requested".into())
+        );
+        assert_eq!(*handles.grabs.borrow(), 0);
+        assert!(stop_path.exists());
 
         let (transport, mut brain) = mem_pair();
         let (backends, _) = fakes::backends(None);
