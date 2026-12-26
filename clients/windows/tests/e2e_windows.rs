@@ -570,9 +570,21 @@ fn the_hooks_see_the_users_escape_twice_and_ignore_the_agents() {
     esc(freefall_windows::keys::EXTRA_INFO);
     std::thread::sleep(Duration::from_millis(200));
     let mut a = InputArbiter::new();
-    let decisions: Vec<Decision> = monitor.drain().into_iter().map(|e| a.observe(e, true)).collect();
-    assert!(!decisions.is_empty(), "the hooks saw nothing");
-    assert!(decisions.iter().all(|d| *d == Decision::Ignore), "{decisions:?}");
+    // A live desktop can also report real pointer movement. Feed every event to the
+    // arbiter, but check the two injected Escape presses independently of that input.
+    let mut tagged = 0;
+    for e in monitor.drain() {
+        let decision = a.observe(e, true);
+        if matches!(
+            e.kind,
+            freefall_client_core::safety::UserEventKind::KeyDown { escape: true }
+        ) {
+            assert_eq!(e.tag, freefall_client_core::safety::EVENT_TAG);
+            assert_eq!(decision, Decision::Ignore);
+            tagged += 1;
+        }
+    }
+    assert_eq!(tagged, 2, "both tagged Escape presses must reach the hook");
     // The same keys untagged (as if the user pressed them): Esc twice stops everything.
     esc(0);
     esc(0);

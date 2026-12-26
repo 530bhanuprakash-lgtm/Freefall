@@ -85,14 +85,18 @@ namespace FreefallGui
         public static bool AlwaysOnTop = true;
         public static string PrivateApp = "";
         public static string VoiceLanguage = ""; // "", "en", "hi", "te"
-        public static string SttEngine = "auto"; // "auto", "gemini", "windows"
+        public static string MicInput = "Windows default";
+        public static string SttEngine = "auto"; // auto, gemini, windows or parakeet
         public static int TtsRate = 0; // -4..+4
         public static int TtsVolume = 100; // 0..100
+        public static bool WindowsFallback;
+        public static bool PreferPiper = true;
         public static string TtsVoice = "";
         public static bool ContinuousVoice = false;
         public static bool StartWithWindows = false;
         public static bool OnboardingDone = false;
         public static string ThemeMode = "light"; // "light", "dark", "system"
+        public static Dictionary<string, string> Models = new Dictionary<string, string>();
         public static Dictionary<string, string> Keys = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         public static void Load()
@@ -117,14 +121,18 @@ namespace FreefallGui
                         else if (k == "ALWAYS_ON_TOP") AlwaysOnTop = v != "0";
                         else if (k == "PRIVATE_APP") PrivateApp = v;
                         else if (k == "VOICE_LANG") VoiceLanguage = v;
+                        else if (k == "MIC_INPUT") MicInput = v;
+                        else if (k == "STT_FALLBACK") WindowsFallback = v == "windows";
                         else if (k == "STT_ENGINE" && !string.IsNullOrEmpty(v)) SttEngine = v;
                         else if (k == "TTS_RATE") { int r; if (int.TryParse(v, out r) && r >= -4 && r <= 4) TtsRate = r; }
                         else if (k == "TTS_VOL") { int vol; if (int.TryParse(v, out vol) && vol >= 0 && vol <= 100) TtsVolume = vol; }
+                        else if (k == "TTS_ENGINE") PreferPiper = v == "piper";
                         else if (k == "TTS_VOICE") TtsVoice = v;
                         else if (k == "CONTINUOUS_VOICE") ContinuousVoice = v == "1";
                         else if (k == "START_WITH_WIN") StartWithWindows = v == "1";
                         else if (k == "ONBOARDING_DONE") OnboardingDone = v == "1";
                         else if (k == "THEME_MODE" && !string.IsNullOrEmpty(v)) ThemeMode = v;
+                        else if (k.StartsWith("MODEL:")) Models[k.Substring(6)] = v;
                         else if (k.StartsWith("KEY:")) Keys[k.Substring(4)] = v;
                     }
                 }
@@ -161,14 +169,19 @@ namespace FreefallGui
                 sb.Append("ALWAYS_ON_TOP=").Append(AlwaysOnTop ? "1" : "0").Append('\n');
                 sb.Append("PRIVATE_APP=").Append(PrivateApp ?? "").Append('\n');
                 sb.Append("VOICE_LANG=").Append(VoiceLanguage ?? "").Append('\n');
+                sb.Append("MIC_INPUT=").Append(MicInput).Append('\n');
+                sb.Append("STT_FALLBACK=").Append(WindowsFallback ? "windows" : "none").Append('\n');
                 sb.Append("STT_ENGINE=").Append(SttEngine ?? "auto").Append('\n');
                 sb.Append("TTS_RATE=").Append(TtsRate).Append('\n');
                 sb.Append("TTS_VOL=").Append(TtsVolume).Append('\n');
+                sb.Append("TTS_ENGINE=").Append(PreferPiper ? "piper" : "windows").Append('\n');
                 sb.Append("TTS_VOICE=").Append(TtsVoice ?? "").Append('\n');
                 sb.Append("CONTINUOUS_VOICE=").Append(ContinuousVoice ? "1" : "0").Append('\n');
                 sb.Append("START_WITH_WIN=").Append(StartWithWindows ? "1" : "0").Append('\n');
                 sb.Append("ONBOARDING_DONE=").Append(OnboardingDone ? "1" : "0").Append('\n');
                 sb.Append("THEME_MODE=").Append(ThemeMode ?? "light").Append('\n');
+                foreach (var model in Models)
+                    sb.Append("MODEL:").Append(model.Key).Append('=').Append(model.Value).Append('\n');
                 foreach (var kv in Keys)
                 {
                     if (!string.IsNullOrWhiteSpace(kv.Value))
@@ -190,7 +203,7 @@ namespace FreefallGui
 
         public static bool HasAnyKey()
         {
-            string[] known = { "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY" };
+            string[] known = { "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY" };
             foreach (string k in known)
                 if (!string.IsNullOrWhiteSpace(GetKey(k))) return true;
             return false;
@@ -451,25 +464,25 @@ namespace FreefallGui
                 ClearAll();
                 return true;
             }
-            var mc = Regex.Match(t, @"^circle\s+(\d+)\s+(\d+)\s+(\d+)", RegexOptions.IgnoreCase);
+            var mc = Regex.Match(t, @"^circle\s+(-?\d{1,6})\s+(-?\d{1,6})\s+(\d{1,6})$", RegexOptions.IgnoreCase);
             if (mc.Success)
             {
                 Add(new InkShape { Kind = "circle", X1 = int.Parse(mc.Groups[1].Value), Y1 = int.Parse(mc.Groups[2].Value), R = int.Parse(mc.Groups[3].Value) });
                 return true;
             }
-            var ma = Regex.Match(t, @"^arrow\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)", RegexOptions.IgnoreCase);
+            var ma = Regex.Match(t, @"^arrow\s+(-?\d{1,6})\s+(-?\d{1,6})\s+(-?\d{1,6})\s+(-?\d{1,6})", RegexOptions.IgnoreCase);
             if (ma.Success)
             {
                 Add(new InkShape { Kind = "arrow", X1 = int.Parse(ma.Groups[1].Value), Y1 = int.Parse(ma.Groups[2].Value), X2 = int.Parse(ma.Groups[3].Value), Y2 = int.Parse(ma.Groups[4].Value) });
                 return true;
             }
-            var mh = Regex.Match(t, @"^highlight\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)", RegexOptions.IgnoreCase);
+            var mh = Regex.Match(t, @"^highlight\s+(-?\d{1,6})\s+(-?\d{1,6})\s+(\d{1,6})\s+(\d{1,6})$", RegexOptions.IgnoreCase);
             if (mh.Success)
             {
                 Add(new InkShape { Kind = "highlight", X1 = int.Parse(mh.Groups[1].Value), Y1 = int.Parse(mh.Groups[2].Value), X2 = int.Parse(mh.Groups[3].Value), Y2 = int.Parse(mh.Groups[4].Value) });
                 return true;
             }
-            var mp = Regex.Match(t, @"^point\s+(\d+)\s+(\d+)(?:\s+""([^""]*)"")?", RegexOptions.IgnoreCase);
+            var mp = Regex.Match(t, @"^point\s+(-?\d{1,6})\s+(-?\d{1,6})(?:\s+""([^""]*)"")?", RegexOptions.IgnoreCase);
             if (mp.Success)
             {
                 Add(new InkShape { Kind = "point", X1 = int.Parse(mp.Groups[1].Value), Y1 = int.Parse(mp.Groups[2].Value), Label = mp.Groups[3].Success ? mp.Groups[3].Value : "" });
@@ -700,6 +713,11 @@ namespace FreefallGui
                     StopUnlocked();
                     throw new InvalidOperationException("Local voice worker exited unexpectedly.");
                 }
+                if (!Regex.IsMatch(line, "^\\s*\\{\\s*\"id\"\\s*:\\s*" + reqId + "\\s*[,}]"))
+                {
+                    StopUnlocked();
+                    throw new InvalidDataException("Voice worker returned an unexpected request ID.");
+                }
                 return line;
             }
         }
@@ -793,8 +811,6 @@ namespace FreefallGui
         private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
         [DllImport("user32.dll")]
         private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
-        [DllImport("winmm.dll", EntryPoint = "mciSendStringW", CharSet = CharSet.Unicode)]
-        private static extern int MciSendString(string command, StringBuilder returnValue, int returnLength, IntPtr winHandle);
         private const int WM_NCLBUTTONDOWN = 0xA1;
         private const int HT_CAPTION = 0x2;
         private const int WM_HOTKEY = 0x0312;
@@ -839,8 +855,15 @@ namespace FreefallGui
         private System.Media.SoundPlayer piperPlayer;
         private bool isListening;
         private bool isRecordingWav;
-        private bool isSpeaking;
+        private volatile bool isSpeaking;
+        private int speechId;
         private string wavPath;
+        private MicCapture capture;
+        private volatile bool taskPending;
+        private volatile int generation;
+        private string recordingEngine;
+        private long lastSignal;
+        private readonly Stopwatch elapsedRecording = new Stopwatch();
 
         private CursorBadgeForm cursorBadge;
         private AnnotationOverlayForm annotationOverlay;
@@ -912,6 +935,7 @@ namespace FreefallGui
             continuousTimer.Tick += (s, e) =>
             {
                 continuousTimer.Stop();
+                if (SettingsStore.ContinuousVoice && !isClosing && clientProcess != null) { continuousTimer.Start(); return; }
                 if (SettingsStore.ContinuousVoice && !isClosing && !isListening && !isRecordingWav && !isSpeaking && clientProcess == null)
                     ToggleVoice();
             };
@@ -924,8 +948,10 @@ namespace FreefallGui
                     synthesizer.SpeakStarted += (s, e) => { isSpeaking = true; };
                     synthesizer.SpeakCompleted += (s, e) =>
                     {
+                        if (e.Cancelled) return;
                         isSpeaking = false;
-                        if (SettingsStore.ContinuousVoice && !isClosing && !e.Cancelled)
+                        if (clientProcess == null) SetState(CompanionState.Ready, "Ready");
+                        if (SettingsStore.ContinuousVoice && !isClosing)
                             BeginInvoke(new Action(() => { continuousTimer.Stop(); continuousTimer.Start(); }));
                     };
                 }
@@ -1216,7 +1242,7 @@ namespace FreefallGui
                 Text = "Stop",
                 Visible = false
             };
-            btnStop.Click += (s, e) => StopEverything();
+            btnStop.Click += (s, e) => { if (isRecordingWav) FinishWavRecordingAndTranscribe(); else StopEverything(); };
 
             stepTimeline = new StepTimelinePanel
             {
@@ -1498,6 +1524,7 @@ namespace FreefallGui
 
         private void SelectMode(AgentMode mode)
         {
+            if (taskPending || clientProcess != null) { SetStep("Stop the active task before switching modes."); return; }
             if (mode == AgentMode.Drive && !driveAuthorized)
             {
                 var r = MessageBox.Show(
@@ -1599,6 +1626,16 @@ namespace FreefallGui
                 BeginInvoke(new Action(() => SetState(state, text)));
                 return;
             }
+            if (state == CompanionState.Ready && isSpeaking)
+            {
+                sendEnabled = false;
+                askBar.SetListening(false);
+                lblStatusText.Text = "Speaking";
+                cursorBadge.ShowState("Speaking", UiTheme.Canopy);
+                btnStop.Visible = true;
+                btnStop.Text = "Stop";
+                return;
+            }
             lblStatusText.Text = text;
             switch (state)
             {
@@ -1618,7 +1655,7 @@ namespace FreefallGui
                     break;
                 case CompanionState.Listening:
                     lblStatusDot.ForeColor = UiTheme.Canopy;
-                    btnStop.Text = "Stop";
+                    btnStop.Text = isRecordingWav ? "Finish" : "Stop";
                     btnStop.Visible = true;
                     askBar.SetListening(true);
                     cursorBadge.ShowState("Listening", UiTheme.Canopy);
@@ -1629,7 +1666,7 @@ namespace FreefallGui
                     btnStop.Text = "Stop";
                     btnStop.Visible = true;
                     askBar.SetListening(false);
-                    cursorBadge.ShowState("Thinking", UiTheme.Canopy);
+                    cursorBadge.ShowState(text.StartsWith("Transcrib") ? "Transcribing" : currentMode == AgentMode.Guide ? "Guiding" : "Thinking", UiTheme.Canopy);
                     break;
                 case CompanionState.Acting:
                     lblStatusDot.ForeColor = UiTheme.Hold;
@@ -1637,7 +1674,7 @@ namespace FreefallGui
                     btnStop.Text = "Stop";
                     btnStop.Visible = true;
                     askBar.SetListening(false);
-                    cursorBadge.ShowState("Working", UiTheme.Canopy);
+                    cursorBadge.ShowState("Executing", UiTheme.Canopy);
                     break;
                 case CompanionState.Error:
                     lblStatusDot.ForeColor = UiTheme.Cutaway;
@@ -1674,17 +1711,22 @@ namespace FreefallGui
         private void SpeakAsync(string text)
         {
             if (!SettingsStore.SpeakReplies || string.IsNullOrWhiteSpace(text)) return;
+            if (InvokeRequired) { BeginInvoke(new Action(() => SpeakAsync(text))); return; }
+            continuousTimer.Stop();
+            int id = Interlocked.Increment(ref speechId);
             string safe = SettingsStore.Redact(text);
             // Echo guard: never record while speaking aloud.
             if (isListening || isRecordingWav) StopVoice();
             try { if (synthesizer != null) synthesizer.SpeakAsyncCancelAll(); } catch { }
             try { if (piperPlayer != null) piperPlayer.Stop(); } catch { }
 
+            isSpeaking = true;
+            SetState(CompanionState.Ready, "Speaking");
             string helper = Path.Combine(baseDir, "local_voice_setup.py");
             string piperModel = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "Freefall", "piper", "voices", "en_US-lessac-medium.onnx");
-            if (File.Exists(brainPython) && File.Exists(helper) && File.Exists(piperModel))
+            if (SettingsStore.PreferPiper && File.Exists(brainPython) && File.Exists(helper) && File.Exists(piperModel))
             {
                 isSpeaking = true;
                 double scale = Math.Max(0.6, Math.Min(1.6, 1.0 - (SettingsStore.TtsRate * 0.1)));
@@ -1698,31 +1740,37 @@ namespace FreefallGui
                         bool ok = voiceWorker != null && voiceWorker.Speak(safe, outWav, scale, vol, 30000, out piperErr);
                         if (!ok && !string.IsNullOrEmpty(piperErr))
                             Log("Piper TTS fallback (" + piperErr + ")", AccentAmber);
-                        if (ok && !isClosing)
+                        if (id != speechId || isClosing) return;
+                        if (ok)
                         {
                             piperPlayer = new System.Media.SoundPlayer(outWav);
-                            piperPlayer.PlaySync();
+                            if (id == speechId) piperPlayer.PlaySync();
                         }
-                        else if (synthesizer != null && !isClosing)
-                        {
-                            synthesizer.Rate = SettingsStore.TtsRate;
-                            synthesizer.Volume = vol;
-                            synthesizer.SpeakAsync(safe);
-                        }
+                        else throw new IOException("Piper unavailable");
                     }
-                    catch { }
-                    finally
+                    catch (Exception ex)
                     {
-                        isSpeaking = false;
-                        try { if (File.Exists(outWav)) File.Delete(outWav); } catch { }
-                        if (SettingsStore.ContinuousVoice && !isClosing)
-                            BeginInvoke(new Action(() => { continuousTimer.Stop(); continuousTimer.Start(); }));
+                        Log("Using Windows speech: " + ex.Message, AccentAmber);
+                        if (!isClosing) BeginInvoke(new Action(() => { if (id == speechId) SpeakWindows(safe); }));
+                        return;
                     }
+                    finally { try { File.Delete(outWav); } catch { } }
+                    if (!isClosing) BeginInvoke(new Action(() =>
+                    {
+                        if (id != speechId) return;
+                        isSpeaking = false;
+                        if (clientProcess == null) SetState(CompanionState.Ready, "Ready");
+                        if (SettingsStore.ContinuousVoice) continuousTimer.Start();
+                    }));
                 });
                 return;
             }
+            SpeakWindows(safe);
+        }
 
-            if (synthesizer == null) return;
+        private void SpeakWindows(string safe)
+        {
+            if (synthesizer == null) { isSpeaking = false; SetState(CompanionState.Ready, "No voice available"); return; }
             try
             {
                 synthesizer.Rate = SettingsStore.TtsRate;
@@ -1734,7 +1782,7 @@ namespace FreefallGui
                 isSpeaking = true;
                 synthesizer.SpeakAsync(safe);
             }
-            catch { isSpeaking = false; }
+            catch { isSpeaking = false; SetState(CompanionState.Ready, "Playback failed"); }
         }
 
         private void Log(string line, Color color)
@@ -1918,6 +1966,7 @@ namespace FreefallGui
 
         private void ToggleVoice()
         {
+            generation++;
             if (isRecordingWav)
             {
                 FinishWavRecordingAndTranscribe();
@@ -1928,7 +1977,7 @@ namespace FreefallGui
                 StopVoice();
                 return;
             }
-            if (clientProcess != null)
+            if (taskPending || clientProcess != null)
             {
                 StopEverything();
                 return;
@@ -1937,6 +1986,8 @@ namespace FreefallGui
             // Echo guard: cancel any spoken output before opening the microphone.
             if (isSpeaking)
             {
+                Interlocked.Increment(ref speechId);
+                if (piperPlayer != null) piperPlayer.Stop();
                 try { if (synthesizer != null) synthesizer.SpeakAsyncCancelAll(); } catch { }
                 isSpeaking = false;
             }
@@ -1945,6 +1996,11 @@ namespace FreefallGui
             if (SettingsStore.SttEngine == "parakeet")
             {
                 StartWavRecording();
+                return;
+            }
+            if (SettingsStore.SttEngine == "gemini" && string.IsNullOrWhiteSpace(geminiKey))
+            {
+                SetAnswer("Gemini speech requires a Gemini API key. Select Parakeet for local recognition.");
                 return;
             }
             bool useGemini = (SettingsStore.SttEngine == "gemini" || SettingsStore.SttEngine == "auto")
@@ -1973,6 +2029,7 @@ namespace FreefallGui
                         {
                             BeginInvoke(new Action(() =>
                             {
+                                if (!isListening || isRecordingWav || isClosing) return;
                                 StopVoice();
                                 txtAsk.Text = spoken;
                                 RunTask(spoken);
@@ -1989,7 +2046,7 @@ namespace FreefallGui
                             {
                                 Log("Windows STT error: " + ev.Error.Message, AccentRed);
                                 SetAnswer("Speech recognition failed: " + ev.Error.Message);
-                                SetState(CompanionState.Error, "Mic error");
+                                SetState(CompanionState.Ready, "Mic error");
                             }
                             else if (ev.InitialSilenceTimeout || ev.BabbleTimeout || ev.Result == null)
                             {
@@ -2012,7 +2069,7 @@ namespace FreefallGui
             catch (Exception ex)
             {
                 isListening = false;
-                SetState(CompanionState.Error, "Mic unavailable");
+                SetState(CompanionState.Ready, "Mic unavailable");
                 SetAnswer("Microphone unavailable: " + ex.Message);
                 Log("Voice error: " + ex.Message, AccentRed);
             }
@@ -2023,34 +2080,40 @@ namespace FreefallGui
             try
             {
                 wavPath = Path.Combine(Path.GetTempPath(), "freefall_mic_" + Guid.NewGuid().ToString("N") + ".wav");
-                MciSendString("close freefallmic", null, 0, IntPtr.Zero);
-                int r1 = MciSendString("open new type waveaudio alias freefallmic", null, 0, IntPtr.Zero);
-                if (r1 != 0) throw new InvalidOperationException("Cannot open Windows microphone (MCI code " + r1 + ").");
-                MciSendString("set freefallmic time format ms bitspersample 16 channels 1 samplespersec 16000 alignment 2 bytespersec 32000", null, 0, IntPtr.Zero);
-                int r2 = MciSendString("record freefallmic", null, 0, IntPtr.Zero);
-                if (r2 != 0) throw new InvalidOperationException("Cannot start recording (MCI code " + r2 + ").");
+                recordingEngine = SettingsStore.SttEngine == "parakeet" ? "Parakeet" : "Gemini";
+                capture = new MicCapture(SettingsStore.MicInput);
+                lastSignal = 0;
+                elapsedRecording.Restart();
                 isRecordingWav = true;
                 isListening = true;
                 if (wavTimer == null)
                 {
-                    wavTimer = new System.Windows.Forms.Timer { Interval = 20000 };
+                    wavTimer = new System.Windows.Forms.Timer { Interval = 100 };
                     wavTimer.Tick += (s, ev) =>
                     {
-                        wavTimer.Stop();
-                        if (isRecordingWav)
-                            FinishWavRecordingAndTranscribe();
+                        if (!isRecordingWav) return;
+                        try
+                        {
+                            int level = capture.Poll();
+                            SetStep(recordingEngine + " input " + level + "% | Click Finish when done (20s max)");
+                            long now = elapsedRecording.ElapsedMilliseconds;
+                            if (level >= 12) lastSignal = now;
+                            if (now >= 20000 || (SettingsStore.ContinuousVoice && lastSignal > 0 &&
+                                now > 2000 && now - lastSignal > 1500)) FinishWavRecordingAndTranscribe();
+                        }
+                        catch (Exception ex) { StopVoice(); SetAnswer(ex.Message); }
                     };
                 }
                 wavTimer.Stop();
                 wavTimer.Start();
                 SetState(CompanionState.Listening, "Listening...");
-                SetStep("Recording — click Stop when done (auto-stops at 20s).");
+                SetStep("Recording — click Finish when done (auto-stops at 20s).");
             }
             catch (Exception ex)
             {
                 isRecordingWav = false;
                 isListening = false;
-                SetState(CompanionState.Error, "Mic unavailable");
+                SetState(CompanionState.Ready, "Mic unavailable");
                 SetAnswer("Microphone unavailable: " + ex.Message);
                 Log("Mic record error: " + ex.Message, AccentRed);
             }
@@ -2063,15 +2126,24 @@ namespace FreefallGui
             isRecordingWav = false;
             isListening = false;
             SetState(CompanionState.Thinking, "Transcribing...");
-            SetStep(SettingsStore.SttEngine == "parakeet" ? "Transcribing locally with Parakeet..." : "Sending audio to Gemini for transcription...");
-
+            int request = ++generation;
+            bool fallback = SettingsStore.WindowsFallback;
+            string engine = recordingEngine;
+            SetStep("Transcribing with " + engine + "...");
             try
             {
-                MciSendString("stop freefallmic", null, 0, IntPtr.Zero);
-                MciSendString("save freefallmic \"" + localWav + "\"", null, 0, IntPtr.Zero);
-                MciSendString("close freefallmic", null, 0, IntPtr.Zero);
+                byte[] audio = capture.Finish();
+                Log("Input " + capture.Summary, AccentBlue);
+                if (capture.Rms < 0.0001) throw new IOException("Very low input. Check Settings > Microphone. " + capture.Summary);
+                File.WriteAllBytes(localWav, audio);
             }
-            catch { }
+            catch (Exception ex)
+            {
+                try { File.Delete(localWav); } catch { }
+                SetAnswer("Recording failed: " + ex.Message);
+                SetState(CompanionState.Ready, "Ready");
+                return;
+            }
 
             ThreadPool.QueueUserWorkItem(_ =>
             {
@@ -2091,10 +2163,27 @@ namespace FreefallGui
                         return;
                     }
                     string text;
-                    if (SettingsStore.SttEngine == "parakeet")
-                        text = TranscribeWithParakeet(localWav);
+                    if (engine == "Parakeet")
+                    {
+                        try { text = TranscribeWithParakeet(localWav); }
+                        catch (Exception localError)
+                        {
+                            if (!fallback || request != generation) throw;
+                            Log("Parakeet failed: " + localError.Message, AccentAmber);
+                            engine = "Windows";
+                            SetStep("Transcribing locally with Windows fallback...");
+                            using (var local = new SpeechRecognitionEngine())
+                            {
+                                local.LoadGrammar(new DictationGrammar());
+                                local.SetInputToWaveFile(localWav);
+                                var recognized = local.Recognize();
+                                text = recognized == null ? "" : recognized.Text;
+                            }
+                        }
+                    }
                     else
                         text = TranscribeWithGemini(wavBytes);
+                    if (request != generation) return;
                     if (string.IsNullOrWhiteSpace(text))
                     {
                         SetState(CompanionState.Ready, "Ready");
@@ -2103,6 +2192,7 @@ namespace FreefallGui
                     }
                     BeginInvoke(new Action(() =>
                     {
+                        if (request != generation || isClosing) return;
                         if (SettingsStore.LooksLikeSecret(text))
                         {
                             SetAnswer("Refused potential API key text in voice transcript.");
@@ -2115,9 +2205,10 @@ namespace FreefallGui
                 }
                 catch (Exception ex)
                 {
-                    Log("Gemini STT error: " + ex.Message, AccentRed);
+                    if (request != generation) return;
+                    Log(engine + " STT error: " + ex.Message, AccentRed);
                     SetAnswer("Voice transcription failed: " + ex.Message);
-                    SetState(CompanionState.Error, "STT error");
+                    SetState(CompanionState.Ready, "Ready");
                 }
                 finally
                 {
@@ -2265,21 +2356,17 @@ namespace FreefallGui
             if (isRecordingWav)
             {
                 isRecordingWav = false;
-                try
-                {
-                    MciSendString("stop freefallmic", null, 0, IntPtr.Zero);
-                    MciSendString("close freefallmic", null, 0, IntPtr.Zero);
-                }
-                catch { }
+                if (capture != null) capture.Dispose();
             }
             try { if (recognizer != null) recognizer.RecognizeAsyncCancel(); } catch { }
             if (clientProcess == null)
                 SetState(CompanionState.Ready, "Ready");
         }
 
-        private void RunTask(string task)
+        private async void RunTask(string task)
         {
-            if (string.IsNullOrWhiteSpace(task) || clientProcess != null) return;
+            if (string.IsNullOrWhiteSpace(task) || taskPending || clientProcess != null) return;
+            generation++;
             StopVoice();
 
             if (brainProcess == null || brainProcess.HasExited)
@@ -2305,6 +2392,35 @@ namespace FreefallGui
                 Log("Note: Guide mode only explains. Switch to Drive mode to click/type.", AccentAmber);
             }
 
+            string app = RegisteredApp.Match(task);
+            if (app != "" && currentMode == AgentMode.Drive && driveAuthorized)
+            {
+                if (MessageBox.Show(this, "Open " + app + " using Windows?", "Confirm Drive action",
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                {
+                    SetState(CompanionState.Ready, "Ready");
+                    return;
+                }
+                int action = ++generation;
+                txtAsk.Clear();
+                AddRecent(task);
+                SetState(CompanionState.Acting, "Opening " + app);
+                SetStep("Checking the foreground window...");
+                string result;
+                try
+                {
+                    result = await RegisteredApp.Launch(app) ? app + " is in the foreground." :
+                        "Could not verify " + app + " in the foreground. Check the Start menu registration.";
+                }
+                catch (Exception ex) { result = "Launch failed: " + ex.Message; }
+                if (isClosing || action != generation) return;
+                SetState(CompanionState.Ready, "Ready");
+                SetStep(result);
+                SetAnswer(result);
+                SpeakAsync(result);
+                return;
+            }
+
             if (!screenConsentAccepted)
             {
                 var r = MessageBox.Show(
@@ -2314,7 +2430,7 @@ namespace FreefallGui
                     "Allow Screen Sharing?",
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Question);
-                if (r != DialogResult.Yes) return;
+                if (r != DialogResult.Yes) { SetState(CompanionState.Ready, "Ready"); return; }
                 screenConsentAccepted = true;
             }
 
@@ -2350,6 +2466,9 @@ namespace FreefallGui
 
             Log("> [" + currentMode + "] " + task, AccentBlue);
 
+            taskPending = true;
+            int taskGeneration = generation;
+            AgentMode taskMode = currentMode;
             string localStopFile = stopFilePath;
             ThreadPool.QueueUserWorkItem(_ =>
             {
@@ -2372,6 +2491,7 @@ namespace FreefallGui
 
                     var proc = new Process { StartInfo = psi };
                     clientProcess = proc;
+                    if (taskGeneration != generation || isClosing) return;
 
                     proc.OutputDataReceived += (s, ev) =>
                     {
@@ -2391,7 +2511,7 @@ namespace FreefallGui
                                         MessageBoxButtons.YesNo,
                                         MessageBoxIcon.Warning,
                                         MessageBoxDefaultButton.Button2);
-                                    yes = (dr == DialogResult.Yes);
+                                    yes = dr == DialogResult.Yes && taskGeneration == generation && !isClosing;
                                 }));
                             }
                             catch { yes = false; }
@@ -2405,9 +2525,13 @@ namespace FreefallGui
                             return;
                         }
                         Log(ev.Data, TextPrimary);
-                        if (currentMode == AgentMode.Guide && annotationOverlay != null)
-                            annotationOverlay.TryHandleLine(ev.Data);
-                        if (ev.Data.StartsWith("say:"))
+                        if (taskMode == AgentMode.Guide && annotationOverlay != null)
+                            BeginInvoke(new Action(() =>
+                            {
+                                if (!isClosing && currentMode == taskMode && generation == taskGeneration)
+                                    annotationOverlay.TryHandleLine(ev.Data);
+                            }));
+                        if (taskGeneration == generation && ev.Data.StartsWith("say:"))
                         {
                             string msg = ev.Data.Substring(4).Trim();
                             lastSay = msg;
@@ -2426,7 +2550,9 @@ namespace FreefallGui
                         SetStep(ev.Data);
                     };
 
+                    if (taskGeneration != generation || isClosing) return;
                     proc.Start();
+                    if (taskGeneration != generation || isClosing) File.WriteAllText(localStopFile, "stop");
                     proc.BeginOutputReadLine();
                     proc.BeginErrorReadLine();
                     proc.WaitForExit();
@@ -2451,6 +2577,7 @@ namespace FreefallGui
                 {
                     try { if (!string.IsNullOrEmpty(localStopFile) && File.Exists(localStopFile)) File.Delete(localStopFile); } catch { }
                     clientProcess = null;
+                    taskPending = false;
                     SetState(CompanionState.Ready, "Ready");
                 }
             });
@@ -2468,6 +2595,9 @@ namespace FreefallGui
 
         private void StopEverything()
         {
+            generation++;
+            Interlocked.Increment(ref speechId);
+            isSpeaking = false;
             if (continuousTimer != null) continuousTimer.Stop();
             StopVoice();
             try { if (annotationOverlay != null) annotationOverlay.ClearAll(); } catch { }
@@ -2500,7 +2630,8 @@ namespace FreefallGui
 
         private void OpenSettings()
         {
-            using (var dlg = new SettingsDialog())
+            if (taskPending) { SetStep("Stop the task before changing settings."); return; }
+            using (var dlg = new SettingsDialog(voiceWorker))
             {
                 if (dlg.ShowDialog(this) == DialogResult.OK)
                 {
@@ -2572,18 +2703,17 @@ namespace FreefallGui
         private readonly CheckBox chkContinuous;
         private readonly CheckBox chkStartup;
 
-        [DllImport("winmm.dll", EntryPoint = "mciSendStringW", CharSet = CharSet.Unicode)]
-        private static extern int MciSendString(string command, StringBuilder returnValue, int returnLength, IntPtr winHandle);
 
         private readonly List<ProviderPreset> presets = new List<ProviderPreset>
         {
             new ProviderPreset { DisplayName = "Google Gemini", EnvKey = "GEMINI_API_KEY", DefaultModel = "gemini:gemini-3.1-flash-lite" },
             new ProviderPreset { DisplayName = "OpenRouter", EnvKey = "OPENROUTER_API_KEY", DefaultModel = "openrouter:anthropic/claude-haiku-5.5" },
             new ProviderPreset { DisplayName = "OpenAI", EnvKey = "OPENAI_API_KEY", DefaultModel = "openai:gpt-5.4-mini" },
+            new ProviderPreset { DisplayName = "DeepSeek (Flash vision)", EnvKey = "DEEPSEEK_API_KEY", DefaultModel = "deepseek:deepseek-flash" },
             new ProviderPreset { DisplayName = "Anthropic", EnvKey = "ANTHROPIC_API_KEY", DefaultModel = "anthropic:claude-sonnet-4-5" }
         };
 
-        public SettingsDialog()
+        public SettingsDialog(LocalVoiceWorker worker)
         {
             Text = "Freefall Settings";
             Size = new Size(460, 620);
@@ -2636,7 +2766,32 @@ namespace FreefallGui
             };
             chkShow.CheckedChanged += (s, e) => txtApiKey.UseSystemPasswordChar = !chkShow.Checked;
 
-            var lblT = new Label { Text = "Task Timeout (seconds)", Location = new Point(20, 212), AutoSize = true };
+            var check = new Button { Text = "Test Connection", Location = new Point(260, 175), Size = new Size(164, 28), FlatStyle = FlatStyle.Flat };
+            Controls.Add(check);
+            check.Click += async (sender, args) =>
+            {
+                var preset = (ProviderPreset)cmbProvider.SelectedItem;
+                string model = txtModel.Text.Trim();
+                string key = txtApiKey.Text.Trim();
+                if (!ValidModel(preset, model)) return;
+                if (key.Length == 0) { MessageBox.Show(this, "Enter an API key to test."); return; }
+                check.Enabled = false;
+                check.Text = "Testing...";
+                try
+                {
+                    string root = AppDomain.CurrentDomain.BaseDirectory;
+                    var env = new Dictionary<string,string> { { preset.EnvKey, key }, { "FREEFALL_TEST_MODEL", model } };
+                    var result = await System.Threading.Tasks.Task.Run(() => Proc.Run(
+                        Path.Combine(root, "brain", "python", "python.exe"),
+                        "-I -B \"" + Path.Combine(root, "local_voice_setup.py") + "\" test-provider", 35000, env));
+                    if (!IsDisposed) MessageBox.Show(this, result.TimedOut ? "Connection timed out" :
+                        (string.IsNullOrWhiteSpace(result.Stdout) ? "Provider probe failed to start" : result.Stdout.Trim()), model);
+                }
+                catch (Exception) { if (!IsDisposed) MessageBox.Show(this, "Could not start the bundled provider probe."); }
+                finally { if (!IsDisposed) { check.Enabled = true; check.Text = "Test Connection"; } }
+            };
+
+            var lblT = new Label { Text = "Timeout (sec)", Location = new Point(20, 212), AutoSize = true };
             numTimeout = new NumericUpDown
             {
                 Location = new Point(20, 232),
@@ -2648,7 +2803,7 @@ namespace FreefallGui
                 ForeColor = Color.White
             };
 
-            var lblBg = new Label { Text = "Background Target App (e.g. notepad)", Location = new Point(160, 212), AutoSize = true };
+            var lblBg = new Label { Text = "Background app (e.g. notepad)", Location = new Point(160, 212), AutoSize = true };
             txtPrivateApp = new TextBox
             {
                 Location = new Point(160, 232),
@@ -2661,14 +2816,14 @@ namespace FreefallGui
 
             chkSpeak = new CheckBox
             {
-                Text = "Speak replies aloud (Windows TTS, echo-guarded)",
+                Text = "Speak replies aloud",
                 Location = new Point(20, 266),
                 AutoSize = true,
                 Checked = SettingsStore.SpeakReplies,
                 ForeColor = Color.FromArgb(226, 232, 240)
             };
 
-            var lblLang = new Label { Text = "Voice Language (Gemini STT)", Location = new Point(20, 296), AutoSize = true };
+            var lblLang = new Label { Text = "Gemini language", Location = new Point(20, 296), AutoSize = true };
             cmbLang = new ComboBox
             {
                 Location = new Point(214, 292),
@@ -2684,7 +2839,7 @@ namespace FreefallGui
 
             var btnTestMic = new Button
             {
-                Text = "Test Mic (2s)",
+                Text = "Microphone",
                 Location = new Point(20, 326),
                 Size = new Size(125, 26),
                 FlatStyle = FlatStyle.Flat,
@@ -2693,37 +2848,7 @@ namespace FreefallGui
                 Cursor = Cursors.Hand
             };
             btnTestMic.FlatAppearance.BorderColor = Color.FromArgb(60, 68, 86);
-            btnTestMic.Click += (s, e) =>
-            {
-                btnTestMic.Enabled = false;
-                ThreadPool.QueueUserWorkItem(_ =>
-                {
-                    string tmp = Path.Combine(Path.GetTempPath(), "freefall_mictest.wav");
-                    try
-                    {
-                        MciSendString("close ff_mictest", null, 0, IntPtr.Zero);
-                        int r = MciSendString("open new type waveaudio alias ff_mictest", null, 0, IntPtr.Zero);
-                        if (r != 0) throw new Exception("No microphone available (code " + r + ").");
-                        MciSendString("set ff_mictest time format ms bitspersample 16 channels 1 samplespersec 16000 alignment 2 bytespersec 32000", null, 0, IntPtr.Zero);
-                        MciSendString("record ff_mictest", null, 0, IntPtr.Zero);
-                        Thread.Sleep(2000);
-                        MciSendString("stop ff_mictest", null, 0, IntPtr.Zero);
-                        MciSendString("save ff_mictest \"" + tmp + "\"", null, 0, IntPtr.Zero);
-                        MciSendString("close ff_mictest", null, 0, IntPtr.Zero);
-                        long sz = File.Exists(tmp) ? new FileInfo(tmp).Length : 0;
-                        BeginInvoke(new Action(() => MessageBox.Show(this, "Microphone test succeeded (" + sz + " bytes recorded).", "Freefall Mic Test", MessageBoxButtons.OK, MessageBoxIcon.Information)));
-                    }
-                    catch (Exception ex)
-                    {
-                        BeginInvoke(new Action(() => MessageBox.Show(this, "Microphone test failed: " + ex.Message, "Freefall Mic Test", MessageBoxButtons.OK, MessageBoxIcon.Warning)));
-                    }
-                    finally
-                    {
-                        try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
-                        BeginInvoke(new Action(() => btnTestMic.Enabled = true));
-                    }
-                });
-            };
+            btnTestMic.Click += (s, e) => { using (var dialog = new MicDialog(worker)) dialog.ShowDialog(this); };
 
             var btnTestSpk = new Button
             {
@@ -2736,20 +2861,43 @@ namespace FreefallGui
                 Cursor = Cursors.Hand
             };
             btnTestSpk.FlatAppearance.BorderColor = Color.FromArgb(60, 68, 86);
-            btnTestSpk.Click += (s, e) =>
+            btnTestSpk.Click += async (s, e) =>
             {
                 try
                 {
-                    using (var synth = new SpeechSynthesizer())
+                    btnTestSpk.Enabled = false;
+                    int rate = (int)numTtsRate.Value, volume = (int)numTtsVol.Value;
+                    bool piper = cmbVoice.SelectedIndex == cmbVoice.Items.Count - 1;
+                    string voice = cmbVoice.SelectedIndex > 0 ? cmbVoice.Text : "";
+                    await System.Threading.Tasks.Task.Run(() =>
                     {
-                        synth.Rate = (int)numTtsRate.Value;
-                        synth.SpeakAsync("Freefall voice output is working.");
-                    }
+                        const string phrase = "Freefall voice output is working.";
+                        if (piper)
+                        {
+                            string file = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".wav");
+                            try
+                            {
+                                string error = "Worker unavailable";
+                                if (worker == null || !worker.Speak(phrase, file, 1 - rate * 0.1, volume, 30000, out error))
+                                    throw new IOException(error);
+                                using (var player = new System.Media.SoundPlayer(file)) player.PlaySync();
+                            }
+                            finally { try { File.Delete(file); } catch (IOException) {} }
+                        }
+                        else using (var synth = new SpeechSynthesizer())
+                        {
+                            if (voice != "") synth.SelectVoice(voice);
+                            synth.Volume = volume;
+                            synth.Rate = rate;
+                            synth.Speak(phrase);
+                        }
+                    });
                 }
                 catch (Exception ex)
                 {
                     MessageBox.Show(this, "Speaker test failed: " + ex.Message, "Freefall Speaker Test", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
+                finally { if (!IsDisposed) btnTestSpk.Enabled = true; }
             };
 
             var btnPrivacy = new Button
@@ -2765,7 +2913,7 @@ namespace FreefallGui
             btnPrivacy.FlatAppearance.BorderColor = Color.FromArgb(60, 68, 86);
             btnPrivacy.Click += (s, e) => { try { Process.Start("ms-settings:privacy-microphone"); } catch { } };
 
-            var lblStt = new Label { Text = "Speech Engine", Location = new Point(20, 366), AutoSize = true };
+            var lblStt = new Label { Text = "Speech input", Location = new Point(20, 366), AutoSize = true };
             cmbStt = new ComboBox
             {
                 Location = new Point(130, 362),
@@ -2774,12 +2922,12 @@ namespace FreefallGui
                 BackColor = Color.FromArgb(34, 38, 50),
                 ForeColor = Color.White
             };
-            cmbStt.Items.AddRange(new object[] { "Auto (Gemini → Win)", "Gemini STT", "Windows STT (local)", "Parakeet (local ONNX)" });
+            cmbStt.Items.AddRange(new object[] { "Auto (Gemini → Win)", "Gemini STT", "Windows STT (local)", "Parakeet (local)", "Parakeet + Windows" });
             cmbStt.SelectedIndex = SettingsStore.SttEngine == "gemini" ? 1 :
                                    SettingsStore.SttEngine == "windows" ? 2 :
-                                   SettingsStore.SttEngine == "parakeet" ? 3 : 0;
+                                   SettingsStore.SttEngine == "parakeet" ? (SettingsStore.WindowsFallback ? 4 : 3) : 0;
 
-            var lblRate = new Label { Text = "Speed", Location = new Point(320, 366), AutoSize = true };
+            var lblRate = new Label { Text = "Rate", Location = new Point(317, 366), AutoSize = true };
             numTtsRate = new NumericUpDown
             {
                 Location = new Point(368, 362),
@@ -2803,7 +2951,7 @@ namespace FreefallGui
                 ForeColor = Color.White
             };
 
-            var lblVoice = new Label { Text = "Voice", Location = new Point(122, 404), AutoSize = true };
+            var lblVoice = new Label { Text = "Voice", Location = new Point(119, 404), AutoSize = true };
             cmbVoice = new ComboBox
             {
                 Location = new Point(164, 400),
@@ -2812,7 +2960,7 @@ namespace FreefallGui
                 BackColor = Color.FromArgb(34, 38, 50),
                 ForeColor = Color.White
             };
-            cmbVoice.Items.Add("(Default Windows Voice)");
+            cmbVoice.Items.Add("Windows (default)");
             int selectedVoice = 0;
             try
             {
@@ -2828,11 +2976,12 @@ namespace FreefallGui
                 }
             }
             catch { }
-            cmbVoice.SelectedIndex = selectedVoice;
+            cmbVoice.Items.Add("Piper (Windows fallback)");
+            cmbVoice.SelectedIndex = SettingsStore.PreferPiper ? cmbVoice.Items.Count - 1 : selectedVoice;
 
             chkContinuous = new CheckBox
             {
-                Text = "Continuous voice conversation (auto-listen after reply)",
+                Text = "Listen again after each spoken reply",
                 Location = new Point(20, 434),
                 AutoSize = true,
                 Checked = SettingsStore.ContinuousVoice,
@@ -2841,7 +2990,7 @@ namespace FreefallGui
 
             chkStartup = new CheckBox
             {
-                Text = "Start Freefall automatically with Windows (Ctrl+Space)",
+                Text = "Start Freefall with Windows",
                 Location = new Point(20, 462),
                 AutoSize = true,
                 Checked = SettingsStore.StartWithWindows,
@@ -2907,7 +3056,7 @@ namespace FreefallGui
 
             var btnSave = new Button
             {
-                Text = "Save & Restart Brain",
+                Text = "Save settings",
                 Location = new Point(204, 534),
                 Size = new Size(144, 32),
                 FlatStyle = FlatStyle.Flat,
@@ -2951,6 +3100,25 @@ namespace FreefallGui
                     break;
                 }
             }
+            foreach (Control control in Controls)
+            {
+                if (control is ComboBox)
+                {
+                    var combo = (ComboBox)control;
+                    combo.FlatStyle = FlatStyle.Flat;
+                    combo.DrawMode = DrawMode.OwnerDrawFixed;
+                    combo.ItemHeight = Math.Max(18, combo.Font.Height + 3);
+                    combo.DrawItem += (sender, args) =>
+                    {
+                        args.DrawBackground();
+                        string caption = args.Index < 0 ? combo.Text : combo.GetItemText(combo.Items[args.Index]);
+                        TextRenderer.DrawText(args.Graphics, caption, combo.Font, args.Bounds, args.ForeColor,
+                            TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                        args.DrawFocusRectangle();
+                    };
+                    ((ComboBox)control).DropDownWidth = Math.Max(240, control.Width);
+                }
+            }
             cmbProvider.SelectedIndexChanged += (s, e) => LoadPreset(false);
             cmbProvider.SelectedIndex = idx;
             LoadPreset(true);
@@ -2964,8 +3132,23 @@ namespace FreefallGui
             if (preset == null) return;
             lblKeyHint.Text = "API Key (" + preset.EnvKey + ", encrypted with DPAPI)";
             if (!initial)
-                txtModel.Text = preset.DefaultModel;
+                txtModel.Text = SettingsStore.Models.ContainsKey(preset.EnvKey) ? SettingsStore.Models[preset.EnvKey] : preset.DefaultModel;
             txtApiKey.Text = SettingsStore.GetKey(preset.EnvKey);
+        }
+
+        private bool ValidModel(ProviderPreset preset, string model)
+        {
+            if (!model.StartsWith(preset.DefaultModel.Split(':')[0] + ":", StringComparison.Ordinal) || model.EndsWith(":"))
+            {
+                MessageBox.Show(this, "Use the selected provider prefix, for example " + preset.DefaultModel);
+                return false;
+            }
+            if (preset.EnvKey == "DEEPSEEK_API_KEY" && model != preset.DefaultModel)
+            {
+                MessageBox.Show(this, "For screen tasks use deepseek:deepseek-flash. DeepSeek V4 Pro is text-only.");
+                return false;
+            }
+            return true;
         }
 
         private void OnSave(object sender, EventArgs e)
@@ -2974,11 +3157,13 @@ namespace FreefallGui
             if (preset == null) return;
             string model = txtModel.Text.Trim();
             string key = txtApiKey.Text.Trim();
-            if (string.IsNullOrEmpty(model) || string.IsNullOrEmpty(key))
+            if (string.IsNullOrEmpty(model))
             {
-                MessageBox.Show(this, "Please enter both a Model ID and API Key.", "Freefall", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, "Please enter a Model ID. Local voice tests need no API key.", "Freefall", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
+            if (!ValidModel(preset, model)) return;
+            SettingsStore.Models[preset.EnvKey] = model;
             SettingsStore.Provider = model;
             SettingsStore.ActiveEnvKey = preset.EnvKey;
             SettingsStore.Keys[preset.EnvKey] = key;
@@ -2990,10 +3175,12 @@ namespace FreefallGui
                                           cmbLang.SelectedIndex == 3 ? "te" : "";
             SettingsStore.SttEngine = cmbStt.SelectedIndex == 1 ? "gemini" :
                                       cmbStt.SelectedIndex == 2 ? "windows" :
-                                      cmbStt.SelectedIndex == 3 ? "parakeet" : "auto";
+                                      cmbStt.SelectedIndex >= 3 ? "parakeet" : "auto";
+            SettingsStore.WindowsFallback = cmbStt.SelectedIndex == 4;
             SettingsStore.TtsRate = (int)numTtsRate.Value;
             SettingsStore.TtsVolume = (int)numTtsVol.Value;
-            SettingsStore.TtsVoice = cmbVoice.SelectedIndex > 0 ? cmbVoice.SelectedItem.ToString() : "";
+            SettingsStore.PreferPiper = cmbVoice.SelectedIndex == cmbVoice.Items.Count - 1;
+            if (!SettingsStore.PreferPiper) SettingsStore.TtsVoice = cmbVoice.SelectedIndex > 0 ? cmbVoice.SelectedItem.ToString() : "";
             SettingsStore.ContinuousVoice = chkContinuous.Checked;
             SettingsStore.StartWithWindows = chkStartup.Checked;
             SettingsStore.ApplyStartupRegistry(SettingsStore.StartWithWindows);
@@ -3113,7 +3300,7 @@ namespace FreefallGui
                 Font = new Font("Segoe UI", 9.25f),
                 Visible = false
             };
-            cmbProvider.Items.AddRange(new object[] { "Gemini", "OpenRouter", "OpenAI", "Anthropic" });
+            cmbProvider.Items.AddRange(new object[] { "Gemini", "OpenRouter", "OpenAI", "Anthropic", "DeepSeek" });
             cmbProvider.SelectedIndex = 0;
 
             txtKey = new TextBox
@@ -3285,10 +3472,10 @@ namespace FreefallGui
                 {
                     string envKey = cmbProvider.SelectedIndex == 1 ? "OPENROUTER_API_KEY" :
                                     cmbProvider.SelectedIndex == 2 ? "OPENAI_API_KEY" :
-                                    cmbProvider.SelectedIndex == 3 ? "ANTHROPIC_API_KEY" : "GEMINI_API_KEY";
+                                    cmbProvider.SelectedIndex == 3 ? "ANTHROPIC_API_KEY" : cmbProvider.SelectedIndex == 4 ? "DEEPSEEK_API_KEY" : "GEMINI_API_KEY";
                     string defModel = cmbProvider.SelectedIndex == 1 ? "openrouter:anthropic/claude-haiku-5.5" :
                                       cmbProvider.SelectedIndex == 2 ? "openai:gpt-5.4-mini" :
-                                      cmbProvider.SelectedIndex == 3 ? "anthropic:claude-sonnet-4-5" : "gemini:gemini-3.1-flash-lite";
+                                      cmbProvider.SelectedIndex == 3 ? "anthropic:claude-sonnet-4-5" : cmbProvider.SelectedIndex == 4 ? "deepseek:deepseek-flash" : "gemini:gemini-3.1-flash-lite";
                     SettingsStore.Keys[envKey] = key;
                     SettingsStore.ActiveEnvKey = envKey;
                     if (string.IsNullOrWhiteSpace(SettingsStore.Provider) || cmbProvider.SelectedIndex >= 0)
@@ -3519,8 +3706,6 @@ namespace FreefallGui
 
     public class DiagnosticDialog : Form
     {
-        [DllImport("winmm.dll", EntryPoint = "mciSendStringW", CharSet = CharSet.Unicode)]
-        private static extern int MciSendString(string command, StringBuilder returnValue, int returnLength, IntPtr winHandle);
 
         private readonly TextBox txtReport;
         private readonly Button btnRun;
@@ -3602,8 +3787,9 @@ namespace FreefallGui
             Add("Freefall Diagnostics — " + DateTime.Now.ToString("s"));
             Add("Provider: " + SettingsStore.Provider);
             Add("STT Engine: " + SettingsStore.SttEngine + " | Voice Lang: " + (string.IsNullOrEmpty(SettingsStore.VoiceLanguage) ? "auto" : SettingsStore.VoiceLanguage));
-            Add("API Key Saved: " + (SettingsStore.HasAnyKey() ? "PASS (DPAPI protected)" : "FAIL (missing)"));
-            Add("Emergency Stop: Esc twice (global low-level hook)");
+            Add("[INFO] Selected key " + (string.IsNullOrWhiteSpace(SettingsStore.GetKey(SettingsStore.ActiveEnvKey)) ? "missing" : "available") + ". Use Test Connection to verify authentication.");
+            Add("[MANUAL] Double Escape, desktop actions, AI Guide and continuous conversation not exercised.");
+            Add("[MANUAL] Use Microphone > Play and Test Parakeet for live speech.");
             Add("");
 
             ThreadPool.QueueUserWorkItem(_ =>
@@ -3616,7 +3802,7 @@ namespace FreefallGui
                     using (var g = Graphics.FromImage(bmp))
                     {
                         g.CopyFromScreen(b.Location, Point.Empty, b.Size);
-                        Add("[PASS] Screen Capture: " + b.Width + "x" + b.Height);
+                        Add("[AUTO] Screen capture returned: " + b.Width + "x" + b.Height);
                     }
                 }
                 catch (Exception ex) { Add("[FAIL] Screen Capture: " + ex.Message); }
@@ -3641,29 +3827,21 @@ namespace FreefallGui
                         synth.Volume = Math.Max(0, Math.Min(100, SettingsStore.TtsVolume));
                         synth.Rate = SettingsStore.TtsRate;
                         synth.Speak("Freefall diagnostic speaker test.");
-                        Add("[PASS] Windows TTS Speaker Test");
+                        Add("[AUTO] Windows synthesis completed. Audibility unverified.");
                     }
                 }
                 catch (Exception ex) { Add("[FAIL] Windows TTS: " + ex.Message); }
 
-                // 4. Microphone 1s record + size check
-                string tmp = Path.Combine(Path.GetTempPath(), "ff_diag_mic.wav");
                 try
                 {
-                    MciSendString("close ff_dmic", null, 0, IntPtr.Zero);
-                    int r = MciSendString("open new type waveaudio alias ff_dmic", null, 0, IntPtr.Zero);
-                    if (r != 0) throw new Exception("MCI open code " + r);
-                    MciSendString("set ff_dmic time format ms bitspersample 16 channels 1 samplespersec 16000 alignment 2 bytespersec 32000", null, 0, IntPtr.Zero);
-                    MciSendString("record ff_dmic", null, 0, IntPtr.Zero);
-                    Thread.Sleep(1000);
-                    MciSendString("stop ff_dmic", null, 0, IntPtr.Zero);
-                    MciSendString("save ff_dmic \"" + tmp + "\"", null, 0, IntPtr.Zero);
-                    MciSendString("close ff_dmic", null, 0, IntPtr.Zero);
-                    long sz = File.Exists(tmp) ? new FileInfo(tmp).Length : 0;
-                    Add((sz > 1000 ? "[PASS]" : "[WARN]") + " Microphone Capture (1s): " + sz + " bytes");
+                    using (var mic = new MicCapture(SettingsStore.MicInput))
+                    {
+                        Thread.Sleep(1000);
+                        mic.Finish();
+                        Add((mic.Rms < 0.0001 ? "[WARN] Very low input " : "[INFO] Signal only ") + mic.Summary + " | speech unverified");
+                    }
                 }
                 catch (Exception ex) { Add("[FAIL] Microphone Capture: " + ex.Message); }
-                finally { try { if (File.Exists(tmp)) File.Delete(tmp); } catch { } }
 
                 // 5. Bundled Python + local_voice_setup.py status
                 string py = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "brain", "python", "python.exe");
@@ -3674,7 +3852,25 @@ namespace FreefallGui
                     {
                         var r = Proc.Run(py, "-I -B \"" + helper + "\" status", 15000);
                         string o = (r.Stdout ?? "").Trim();
-                        Add((!r.TimedOut && r.ExitCode == 0 ? "[PASS]" : "[WARN]") + " Local Voice Status: " + o);
+                        Add((!r.TimedOut && r.ExitCode == 0 ? "[INFO]" : "[WARN]") + " Local Voice Status: " + o);
+                        if (o.Contains("\"piper_ready\": true") && o.Contains("\"parakeet_model\": true"))
+                        {
+                            string path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".wav");
+                            try
+                            {
+                                using (var worker = new LocalVoiceWorker(py, helper))
+                                {
+                                    string error;
+                                    if (!worker.Speak("Open the blue notebook.", path, 1, 80, 60000, out error))
+                                        throw new IOException(error);
+                                    string words = worker.Transcribe(path, 120000).TrimEnd('.', '!', '?');
+                                    Add((words.Equals("Open the blue notebook", StringComparison.OrdinalIgnoreCase) ?
+                                        "[AUTO] Matched" : "[WARN] Mismatch") + " Piper WAV to Parakeet: " + words);
+                                }
+                            }
+                            finally { try { File.Delete(path); } catch (IOException) {} }
+                        }
+                        else Add("[SKIP] Local round trip requires both models.");
                     }
                     catch (Exception ex) { Add("[FAIL] Local Voice Status: " + ex.Message); }
                 }

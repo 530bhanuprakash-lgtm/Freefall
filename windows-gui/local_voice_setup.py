@@ -544,6 +544,35 @@ def cmd_serve() -> int:
     return 0
 
 
+async def probe_provider() -> int:
+    import asyncio
+
+    from freefall.providers import get_provider
+    from freefall.providers.base import Message, ProviderError
+
+    try:
+        provider = get_provider(os.environ["FREEFALL_TEST_MODEL"])
+        async with asyncio.timeout(30):
+            parts = [part async for part in provider.stream([Message("user", "Reply only with OK.")], max_tokens=256)]
+        if "".join(parts).strip().upper().rstrip(".") != "OK":
+            log("Unexpected text response. Connection not verified.")
+            return 1
+        log("Authenticated text response verified. Screenshots and tools not tested.")
+        return 0
+    except ProviderError as exc:
+        if exc.status in (401, 403):
+            log("Authentication or access denied. Check the API key and model access.")
+        elif exc.status == 429:
+            log("Rate limited. Check quota or retry later.")
+        else:
+            log(f"Provider request failed (status {exc.status}). Check model availability and connectivity.")
+    except TimeoutError:
+        log("Connection timed out.")
+    except Exception:
+        log("Provider configuration or connection failed.")
+    return 1
+
+
 def main(argv: list[str]) -> int:
     if len(argv) < 2:
         log(
@@ -553,6 +582,10 @@ def main(argv: list[str]) -> int:
         return 2
     cmd = argv[1]
     try:
+        if cmd == "test-provider":
+            import asyncio
+
+            return asyncio.run(probe_provider())
         if cmd == "status":
             return cmd_status()
         if cmd == "install-parakeet-runtime":

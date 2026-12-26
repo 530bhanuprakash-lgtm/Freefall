@@ -336,6 +336,8 @@ jobs:
       # SHA256SUMS, and when SHA256SUMS does not match the files exactly.
       - name: Only release files in dist/
         run: python3 scripts/ci/release_files.py dist
+      - name: Provide the Windows checksum filename
+        run: cp dist/SHA256SUMS dist/SHA256SUMS.txt
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
         with:
           subject-path: dist/*
@@ -348,6 +350,10 @@ jobs:
         run: |
           notes="docs/release-notes/$TAG.md"
           if [ -f "$notes" ]; then how=(--notes-file "$notes"); else how=(--generate-notes); fi
+          if [[ "$TAG" == *-beta.* ]]; then
+            gh release create "$TAG" dist/* --verify-tag --prerelease "${how[@]}" --title "Freefall $TAG"
+            exit 0
+          fi
           d=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || echo none)
           case "$d" in
             true)
