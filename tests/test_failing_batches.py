@@ -34,6 +34,10 @@ def run_turns(monkeypatch, turns, *, max_turns=8, on_settle=None):
     async def request(key, kind, timeout, *, cmds):
         line = cmds[0]["line"]
         lines.append(line)
+        if on_settle is not None and line.startswith("open "):
+            # Keep the two mocked replies distinguishable even on the 16 ms
+            # monotonic clock in Windows Python 3.12.
+            await asyncio.sleep(0.05)
         return {"ok": False, "error": "open_not_found"} if line.startswith("open ") else {"ok": True}
 
     async def run():

@@ -108,7 +108,15 @@ class Executor:
                 res.error = "stopped by kill switch"
                 break
             if ev.kind == "sleep":
-                await asyncio.sleep(ev.ms / 1000.0)
+                delay = ev.ms / 1000.0
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + delay
+                await asyncio.sleep(delay)
+                # Event loops can wake one clock tick early. An explicit wait
+                # is a minimum before the next action, even on coarse clocks.
+                if res.command.verb == "wait":
+                    while (remaining := deadline - loop.time()) > 0 and not self.killswitch.stopped:
+                        await asyncio.sleep(remaining)
                 continue
             if self.live and prev is not None and prev.kind == "mouse_move" and ev.kind == "mouse_down":
                 await asyncio.sleep(0.015)  # let the target see hover before the press
